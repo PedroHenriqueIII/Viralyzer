@@ -1,0 +1,35 @@
+version: '3.8'
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: viralyzer
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: 11112006phr
+      POSTGRES_INITDB_ARGS: --auth=trust
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./:/mnt/host
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  postgres_data:
+  redis_data:

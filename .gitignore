@@ -1,0 +1,36 @@
+# Environment
+.env
+.env.*
+!.env.example
+node_modules
+.next
+out
+dist
+build
+
+# Data
+*.db
+*.sqlite
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea
+.vscode
+*.swp
+*.swo
+
+# Docker
+docker-compose.override.yml
+
+# Cloudflare R2 / AWS S3
+.r2*
+
+# Terraform
+.terraform
+.terraform.lock.hcl
+*.tfstate
+*.tfvars

@@ -1,0 +1,24 @@
+{
+  "name": "@viralyzer/notification-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@viralyzer/database": "workspace:*",
+    "bullmq": "^4.15.3",
+    "ioredis": "^5.3.2",
+    "pino": "^8.17.2",
+    "resend": "^3.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "tsx": "^4.5.0",
+    "typescript": "^5.3.0"
+  }
+}

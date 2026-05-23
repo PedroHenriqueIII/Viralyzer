@@ -1,0 +1,1 @@
+echo "SHOW hba_file;" | docker exec -i viralyzer-postgres-1 psql -h localhost -U dev -d viralyzer 2>&1

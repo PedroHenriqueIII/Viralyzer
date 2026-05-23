@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "strict": false,
+    "noUncheckedIndexedAccess": false,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "resolveJsonModule": true,
+    "isolatedModules": false,
+    "incremental": true,
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "paths": {
+      "@viralyzer/database": ["packages/database/src/index.ts"],
+      "@viralyzer/types": ["packages/types/src/index.ts"],
+      "@viralyzer/utils": ["packages/utils/src/index.ts"],
+      "@viralyzer/crypto": ["packages/crypto/src/index.ts"],
+      "@viralyzer/config": ["packages/config/src/index.ts"]
+    },
+    "rootDir": ".",
+    "composite": false,
+    "allowJs": true
+  },
+  "exclude": ["node_modules", "dist", ".next"]
+}

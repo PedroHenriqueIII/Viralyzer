@@ -1,0 +1,33 @@
+{
+  "name": "viralyzer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Viralyzer - SaaS de gestão de conteúdo para Instagram com agente conversacional IA",
+  "packageManager": "pnpm@8.15.0",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "clean": "turbo run clean && rm -rf node_modules .turbo",
+    "db:generate": "turbo run db:generate --filter=database",
+    "db:push": "turbo run db:push --filter=database",
+    "db:migrate": "turbo run db:migrate --filter=database",
+    "db:studio": "turbo run db:studio --filter=database",
+    "db:seed": "turbo run db:seed --filter=database"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "turbo": "^1.10.16",
+    "typescript": "^5.3.2"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=8.0.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ]
+}

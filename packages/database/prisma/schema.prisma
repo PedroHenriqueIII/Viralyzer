@@ -1,0 +1,328 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────
+// ORGANIZAÇÃO E USUÁRIOS
+// ─────────────────────────────────────────────────────────
+
+model Organization {
+  id               String   @id @default(cuid())
+  name             String
+  slug             String   @unique
+  ownerId          String
+  plan             Plan     @default(STARTER)
+  stripeCustomerId String?  @unique
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  owner            User                @relation("OwnedOrganizations", fields: [ownerId], references: [id])
+  members          OrganizationMember[]
+  workspaces       Workspace[]
+
+  @@index([ownerId])
+}
+
+enum Plan {
+  STARTER
+  PRO
+  AGENCY
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  avatarUrl    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  ownedOrgs    Organization[]      @relation("OwnedOrganizations")
+  memberships  OrganizationMember[]
+  createdPosts Post[]              @relation("PostCreatedBy")
+  approvedPosts Post[]             @relation("PostApprovedBy")
+  postVersions PostVersion[]
+  conversations AgentConversation[]
+}
+
+model OrganizationMember {
+  id             String   @id @default(cuid())
+  organizationId String
+  userId         String
+  role           MemberRole @default(VIEWER)
+  createdAt      DateTime @default(now())
+
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([organizationId])
+}
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  EDITOR
+  REVIEWER
+  CLIENT
+  VIEWER
+}
+
+// ─────────────────────────────────────────────────────────
+// WORKSPACES E CONTAS DE INSTAGRAM
+// ─────────────────────────────────────────────────────────
+
+model Workspace {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization     Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount?
+  conversations    AgentConversation[]
+
+  @@index([organizationId])
+}
+
+model InstagramAccount {
+  id                    String        @id @default(cuid())
+  workspaceId           String        @unique
+  organizationId        String
+  username              String
+  displayName           String
+  profilePictureUrl     String?
+  externalAccountId     String
+  accessTokenEncrypted  String
+  tokenExpiresAt        DateTime?
+  status                AccountStatus @default(ACTIVE)
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  workspace     Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  brandProfile  BrandProfile?
+  posts         Post[]
+  publishLogs   PublishLog[]
+
+  @@index([organizationId])
+}
+
+enum AccountStatus {
+  ACTIVE
+  TOKEN_EXPIRING_SOON
+  TOKEN_EXPIRED
+  DISCONNECTED
+}
+
+model BrandProfile {
+  id                  String   @id @default(cuid())
+  instagramAccountId  String   @unique
+  brandName           String
+  niche               String?
+  targetAudience      String?
+  toneOfVoice         String?
+  description         String?
+  preferredCtas       String[]
+  recurrentHashtags   String[]
+  forbiddenTerms      String[]
+  preferredWords      String[]
+  contentGuidelines   String?
+  exampleGoodPosts    String?
+  exampleBadPosts     String?
+  timezone            String   @default("America/Sao_Paulo")
+  bestPostingTimes    Json?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+}
+
+// ─────────────────────────────────────────────────────────
+// POSTS
+// ─────────────────────────────────────────────────────────
+
+model Post {
+  id                  String      @id @default(cuid())
+  organizationId      String
+  instagramAccountId  String
+  title               String?
+  contentType         ContentType
+  caption             String?
+  hashtags            String[]
+  mentions            String[]
+  location            String?
+  mediaUrls           String[]
+  status              PostStatus  @default(DRAFT)
+  scheduledAt         DateTime?
+  publishedAt         DateTime?
+  externalPostId      String?
+  briefing            String?
+  callToAction        String?
+  objective           String?
+  failureReason       String?
+  createdById         String
+  approvedById        String?
+  approvedAt          DateTime?
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id])
+  createdBy         User             @relation("PostCreatedBy", fields: [createdById], references: [id])
+  approvedBy        User?            @relation("PostApprovedBy", fields: [approvedById], references: [id])
+  versions          PostVersion[]
+  references        PostReference[]
+  publishLogs       PublishLog[]
+  comments          PostComment[]
+
+  @@index([organizationId])
+  @@index([instagramAccountId])
+  @@index([status, scheduledAt])
+  @@index([organizationId, instagramAccountId, scheduledAt])
+}
+
+enum ContentType {
+  IMAGE
+  CAROUSEL
+  REELS
+  STORY
+}
+
+enum PostStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  SCHEDULED
+  PUBLISHING
+  PUBLISHED
+  FAILED
+  CANCELLED
+  ARCHIVED
+}
+
+model PostVersion {
+  id           String   @id @default(cuid())
+  postId       String
+  caption      String?
+  hashtags     String[]
+  mentions     String[]
+  mediaUrls    String[]
+  scheduledAt  DateTime?
+  changedById  String
+  changeReason String?
+  createdAt    DateTime @default(now())
+
+  post     Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+  changedBy User @relation(fields: [changedById], references: [id])
+
+  @@index([postId])
+}
+
+model PostReference {
+  id        String        @id @default(cuid())
+  postId    String
+  type      ReferenceType
+  url       String?
+  text      String?
+  fileUrl   String?
+  notes     String?
+  createdAt DateTime      @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@index([postId])
+}
+
+enum ReferenceType {
+  TEXT
+  URL
+  IMAGE
+  VIDEO
+  BRIEFING
+  TREND
+  COMPETITOR
+}
+
+model PostComment {
+  id        String   @id @default(cuid())
+  postId    String
+  authorId  String
+  content   String
+  createdAt DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@index([postId])
+}
+
+// ─────────────────────────────────────────────────────────
+// AGENTE E CONVERSAS
+// ─────────────────────────────────────────────────────────
+
+model AgentConversation {
+  id             String   @id @default(cuid())
+  organizationId String
+  workspaceId    String
+  userId         String
+  title          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  workspace Workspace    @relation(fields: [workspaceId], references: [id])
+  user      User         @relation(fields: [userId], references: [id])
+  messages  AgentMessage[]
+
+  @@index([workspaceId, userId])
+}
+
+model AgentMessage {
+  id             String      @id @default(cuid())
+  conversationId String
+  role           MessageRole
+  content        Json
+  createdAt      DateTime    @default(now())
+
+  conversation   AgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+// ─────────────────────────────────────────────────────────
+// PUBLICAÇÃO
+// ─────────────────────────────────────────────────────────
+
+model PublishLog {
+  id                 String        @id @default(cuid())
+  postId             String
+  instagramAccountId String
+  status             PublishStatus
+  externalPostId     String?
+  errorMessage       String?
+  errorCode          String?
+  requestPayload     Json?
+  responsePayload    Json?
+  attemptNumber      Int           @default(1)
+  attemptedAt        DateTime      @default(now())
+
+  post             Post             @relation(fields: [postId], references: [id])
+  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id])
+
+  @@index([postId])
+}
+
+enum PublishStatus {
+  SUCCESS
+  FAILED
+  RETRYING
+}
