@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import type { Prisma } from "@prisma/client"
 import { z } from "zod"
+import { canRole, type MemberRole } from "@viralyzer/utils"
 
 const createPostSchema = z.object({
   instagramAccountId: z.string().min(1),
@@ -14,6 +15,7 @@ const createPostSchema = z.object({
   briefing: z.string().optional(),
   callToAction: z.string().optional(),
   objective: z.string().optional(),
+  scheduledAt: z.coerce.date().optional(),
 })
 
 const updatePostSchema = z.object({
@@ -28,6 +30,17 @@ const updatePostSchema = z.object({
   approvedById: z.string().optional(),
   approvedAt: z.coerce.date().optional(),
 })
+const referenceSchema = z.object({
+  type: z.enum(["TEXT", "URL", "IMAGE", "VIDEO", "BRIEFING", "TREND", "COMPETITOR"]),
+  url: z.string().url().optional(),
+  text: z.string().optional(),
+  fileUrl: z.string().url().optional(),
+  notes: z.string().optional(),
+})
+const updateReferenceSchema = referenceSchema.partial()
+const commentSchema = z.object({
+  content: z.string().trim().min(1),
+})
 
 const listPostsQuerySchema = z.object({
   account_id: z.string().optional(),
@@ -39,6 +52,48 @@ const listPostsQuerySchema = z.object({
   offset: z.coerce.number().optional(),
 })
 
+function normalizeEnum(value: unknown): unknown {
+  return typeof value === "string" ? value.toUpperCase() : value
+}
+
+function normalizePostBody(input: unknown): unknown {
+  const body = { ...((input ?? {}) as Record<string, unknown>) }
+  body.contentType ??= normalizeEnum(body.content_type)
+  body.mediaUrls ??= body.media_urls
+  body.scheduledAt ??= body.scheduled_at
+  body.callToAction ??= body.call_to_action
+  body.failureReason ??= body.failure_reason
+  body.approvedById ??= body.approved_by_id
+  body.approvedAt ??= body.approved_at
+  if (body.status) body.status = normalizeEnum(body.status)
+  if (body.contentType) body.contentType = normalizeEnum(body.contentType)
+  return body
+}
+
+function hasRole(request: any, roles: string[]) {
+  return canRole(request.userRole, roles as MemberRole[])
+}
+
+function forbidden(reply: any) {
+  return reply.status(403).send({ error: { code: "FORBIDDEN", message: "Permissao insuficiente" } })
+}
+
+function validationError(reply: any, error: z.ZodError) {
+  return reply.status(400).send({
+    error: {
+      code: "VALIDATION_ERROR",
+      message: "Dados invalidos",
+      details: error.flatten(),
+    },
+  })
+}
+
+const planMonthlyPostLimits: Record<string, number | null> = {
+  STARTER: 30,
+  PRO: 200,
+  AGENCY: null,
+}
+
 export default async function postsRoutes(fastify: FastifyInstance) {
   fastify.get("/posts", async (request, reply) => {
     const { organizationId } = request as any
@@ -47,12 +102,14 @@ export default async function postsRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: { code: "VALIDATION_ERROR", message: query.error.message } })
     }
     const { account_id, status, start_date, end_date, content_type, limit = 20, offset = 0 } = query.data
+    const statuses = status?.split(",").map((item) => item.toUpperCase())
+    const contentTypes = content_type?.split(",").map((item) => item.toUpperCase())
 
     const where: Prisma.PostWhereInput = {
       organizationId,
       ...(account_id ? { instagramAccountId: account_id } : {}),
-      ...(status ? { status: { in: status.split(",") as any } } : {}),
-      ...(content_type ? { contentType: { in: content_type.split(",") as any } } : {}),
+      ...(statuses ? { status: { in: statuses as any } } : {}),
+      ...(contentTypes ? { contentType: { in: contentTypes as any } } : {}),
       ...(start_date ? { scheduledAt: { gte: start_date } } : {}),
       ...(end_date ? { scheduledAt: { ...(start_date ? { lte: end_date } : { lte: end_date }) } } : {}),
     }
@@ -87,15 +144,36 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.post("/posts", async (request, reply) => {
-    const body = createPostSchema.parse(request.body)
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
+    const parsed = createPostSchema.safeParse(normalizePostBody(request.body))
+    if (!parsed.success) return validationError(reply, parsed.error)
+    const body = parsed.data
     const { organizationId, user } = request as any
+    const account = await fastify.prisma.instagramAccount.findFirst({
+      where: { id: body.instagramAccountId, organizationId },
+      select: { id: true },
+    })
+    if (!account) {
+      return reply.status(404).send({ error: { code: "ACCOUNT_NOT_FOUND", message: "Conta de Instagram não encontrada" } })
+    }
+    const org = await fastify.prisma.organization.findUnique({ where: { id: organizationId }, select: { plan: true } })
+    const limit = planMonthlyPostLimits[org?.plan ?? "STARTER"]
+    if (limit !== null) {
+      const monthStart = new Date()
+      monthStart.setUTCDate(1)
+      monthStart.setUTCHours(0, 0, 0, 0)
+      const count = await fastify.prisma.post.count({ where: { organizationId, createdAt: { gte: monthStart } } })
+      if (count >= limit) {
+        return reply.status(402).send({ error: { code: "PLAN_LIMIT_REACHED", message: "Limite mensal de posts do plano atingido" } })
+      }
+    }
 
     const post = await fastify.prisma.post.create({
       data: {
         ...body,
         organizationId,
         createdById: user.sub,
-        status: "DRAFT",
+        status: body.scheduledAt ? "SCHEDULED" : "DRAFT",
       },
       include: { instagramAccount: true },
     } as any)
@@ -116,7 +194,10 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.patch("/posts/:postId", async (request, reply) => {
-    const body = updatePostSchema.parse(request.body)
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
+    const parsed = updatePostSchema.safeParse(normalizePostBody(request.body))
+    if (!parsed.success) return validationError(reply, parsed.error)
+    const body = parsed.data
     const { postId } = request.params as { postId: string }
     const { organizationId, user } = request as any
 
@@ -146,6 +227,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.delete("/posts/:postId", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId } = request as any
 
@@ -164,12 +246,17 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.post("/posts/:postId/schedule", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId } = request as any
-    const { scheduled_at } = request.body as { scheduled_at: string }
-    const scheduledAt = new Date(scheduled_at)
+    const parsed = z
+      .object({ scheduled_at: z.coerce.date().optional(), scheduledAt: z.coerce.date().optional() })
+      .safeParse(request.body)
+    if (!parsed.success) return validationError(reply, parsed.error)
 
-    if (isNaN(scheduledAt.getTime())) {
+    const scheduledAt = parsed.data.scheduledAt ?? parsed.data.scheduled_at
+
+    if (!scheduledAt || isNaN(scheduledAt.getTime())) {
       return reply.status(400).send({ error: { code: "INVALID_DATE", message: "Data de agendamento inválida" } })
     }
 
@@ -186,6 +273,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.delete("/posts/:postId/schedule", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId } = request as any
 
@@ -202,6 +290,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.post("/posts/:postId/approve", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "REVIEWER", "CLIENT"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId, user } = request as any
     const now = new Date()
@@ -219,6 +308,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
   })
 
   fastify.post("/posts/:postId/publish-now", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId } = request as any
 
@@ -253,5 +343,108 @@ export default async function postsRoutes(fastify: FastifyInstance) {
       where: { postId, post: { organizationId } },
     })
     return { data: refs }
+  })
+
+  fastify.post("/posts/:postId/references", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
+    const { postId } = request.params as { postId: string }
+    const { organizationId } = request as any
+    const parsed = referenceSchema.safeParse(request.body)
+    if (!parsed.success) return validationError(reply, parsed.error)
+
+    const post = await fastify.prisma.post.findFirst({ where: { id: postId, organizationId }, select: { id: true } })
+    if (!post) return reply.status(404).send({ error: { code: "POST_NOT_FOUND", message: "Post nao encontrado" } })
+
+    const reference = await fastify.prisma.postReference.create({
+      data: { postId, ...parsed.data },
+    } as any)
+    return reply.status(201).send({ data: reference })
+  })
+
+  fastify.patch("/posts/:postId/references/:referenceId", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
+    const { postId, referenceId } = request.params as { postId: string; referenceId: string }
+    const { organizationId } = request as any
+    const parsed = updateReferenceSchema.safeParse(request.body)
+    if (!parsed.success) return validationError(reply, parsed.error)
+
+    const existing = await fastify.prisma.postReference.findFirst({
+      where: { id: referenceId, postId, post: { organizationId } },
+    })
+    if (!existing) return reply.status(404).send({ error: { code: "REFERENCE_NOT_FOUND", message: "Referencia nao encontrada" } })
+
+    const reference = await fastify.prisma.postReference.update({
+      where: { id: referenceId },
+      data: parsed.data,
+    } as any)
+    return { data: reference }
+  })
+
+  fastify.delete("/posts/:postId/references/:referenceId", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR"])) return forbidden(reply)
+    const { postId, referenceId } = request.params as { postId: string; referenceId: string }
+    const { organizationId } = request as any
+    await fastify.prisma.postReference.deleteMany({
+      where: { id: referenceId, postId, post: { organizationId } },
+    })
+    return { data: { success: true } }
+  })
+
+  fastify.get("/posts/:postId/comments", async (request, reply) => {
+    const { postId } = request.params as { postId: string }
+    const { organizationId } = request as any
+    const comments = await fastify.prisma.postComment.findMany({
+      where: { postId, post: { organizationId } },
+      orderBy: { createdAt: "asc" },
+    })
+    return { data: comments }
+  })
+
+  fastify.post("/posts/:postId/comments", async (request, reply) => {
+    if (!hasRole(request, ["OWNER", "ADMIN", "EDITOR", "REVIEWER", "CLIENT"])) return forbidden(reply)
+    const { postId } = request.params as { postId: string }
+    const { organizationId, user } = request as any
+    const parsed = commentSchema.safeParse(request.body)
+    if (!parsed.success) return validationError(reply, parsed.error)
+
+    const post = await fastify.prisma.post.findFirst({ where: { id: postId, organizationId }, select: { id: true } })
+    if (!post) return reply.status(404).send({ error: { code: "POST_NOT_FOUND", message: "Post nao encontrado" } })
+
+    const comment = await fastify.prisma.postComment.create({
+      data: { postId, authorId: user.sub, content: parsed.data.content },
+    })
+    return reply.status(201).send({ data: comment })
+  })
+
+  fastify.patch("/posts/:postId/comments/:commentId", async (request, reply) => {
+    const { postId, commentId } = request.params as { postId: string; commentId: string }
+    const { organizationId, user } = request as any
+    const parsed = commentSchema.safeParse(request.body)
+    if (!parsed.success) return validationError(reply, parsed.error)
+
+    const existing = await fastify.prisma.postComment.findFirst({
+      where: { id: commentId, postId, post: { organizationId } },
+    })
+    if (!existing) return reply.status(404).send({ error: { code: "COMMENT_NOT_FOUND", message: "Comentario nao encontrado" } })
+    if (existing.authorId !== user.sub && !hasRole(request, ["OWNER", "ADMIN"])) return forbidden(reply)
+
+    const comment = await fastify.prisma.postComment.update({
+      where: { id: commentId },
+      data: { content: parsed.data.content },
+    })
+    return { data: comment }
+  })
+
+  fastify.delete("/posts/:postId/comments/:commentId", async (request, reply) => {
+    const { postId, commentId } = request.params as { postId: string; commentId: string }
+    const { organizationId, user } = request as any
+    const existing = await fastify.prisma.postComment.findFirst({
+      where: { id: commentId, postId, post: { organizationId } },
+    })
+    if (!existing) return reply.status(404).send({ error: { code: "COMMENT_NOT_FOUND", message: "Comentario nao encontrado" } })
+    if (existing.authorId !== user.sub && !hasRole(request, ["OWNER", "ADMIN"])) return forbidden(reply)
+
+    await fastify.prisma.postComment.delete({ where: { id: commentId } })
+    return { data: { success: true } }
   })
 }

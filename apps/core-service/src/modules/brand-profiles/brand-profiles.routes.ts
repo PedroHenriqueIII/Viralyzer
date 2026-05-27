@@ -16,9 +16,25 @@ const brandProfileSchema = z.object({
   bestPostingTimes: z.record(z.array(z.string())).optional(),
 })
 
+function canEditBrand(request: any) {
+  return ["OWNER", "ADMIN", "EDITOR"].includes(request.userRole)
+}
+
+function forbidden(reply: any) {
+  return reply.status(403).send({ error: { code: "FORBIDDEN", message: "Permissao insuficiente" } })
+}
+
 export default async function brandProfilesRoutes(fastify: FastifyInstance) {
   fastify.get("/instagram-accounts/:accountId/brand-profile", async (request, reply) => {
     const { accountId } = request.params as { accountId: string }
+    const { organizationId } = request as any
+    const account = await fastify.prisma.instagramAccount.findFirst({
+      where: { id: accountId, organizationId },
+      select: { id: true },
+    })
+    if (!account) {
+      return reply.status(404).send({ error: { code: "ACCOUNT_NOT_FOUND", message: "Conta de Instagram não encontrada" } })
+    }
     const profile = await fastify.prisma.brandProfile.findUnique({
       where: { instagramAccountId: accountId },
     })
@@ -29,13 +45,39 @@ export default async function brandProfilesRoutes(fastify: FastifyInstance) {
   })
 
   fastify.put("/instagram-accounts/:accountId/brand-profile", async (request, reply) => {
+    if (!canEditBrand(request)) return forbidden(reply)
     const { accountId } = request.params as { accountId: string }
+    const { organizationId } = request as any
     const body = brandProfileSchema.parse(request.body)
+    const account = await fastify.prisma.instagramAccount.findFirst({
+      where: { id: accountId, organizationId },
+      select: { id: true },
+    })
+    if (!account) {
+      return reply.status(404).send({ error: { code: "ACCOUNT_NOT_FOUND", message: "Conta de Instagram não encontrada" } })
+    }
     const profile = await fastify.prisma.brandProfile.upsert({
       where: { instagramAccountId: accountId },
-      create: { instagramAccountId: accountId, brandName: body.brandName || "New Brand" },
+      create: { ...body, instagramAccountId: accountId },
       update: body,
     } as any)
     return { data: profile }
+  })
+
+  fastify.delete("/instagram-accounts/:accountId/brand-profile", async (request, reply) => {
+    if (!canEditBrand(request)) return forbidden(reply)
+    const { accountId } = request.params as { accountId: string }
+    const { organizationId } = request as any
+
+    const account = await fastify.prisma.instagramAccount.findFirst({
+      where: { id: accountId, organizationId },
+      select: { id: true },
+    })
+    if (!account) {
+      return reply.status(404).send({ error: { code: "ACCOUNT_NOT_FOUND", message: "Conta de Instagram nao encontrada" } })
+    }
+
+    await fastify.prisma.brandProfile.deleteMany({ where: { instagramAccountId: accountId } })
+    return { data: { success: true } }
   })
 }

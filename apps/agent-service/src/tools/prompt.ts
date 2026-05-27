@@ -54,7 +54,9 @@ INSTRUÇÕES:
 4. Use o contexto da marca sempre que for gerar conteúdo.
 5. Mantenha o tom de voz configurado no perfil.
 6. Evite o uso de palavras proibidas.
-7. Responda em português brasileiro.`
+7. Quando o usuario pedir imagem ou video, use as ferramentas generate_image ou generate_video e explique o resultado.
+8. Se a midia gerada fizer parte de um post existente, anexe-a ao post usando o campo post_id.
+9. Responda em português brasileiro.`
 }
 
 // ─── Anthropic Tool Definitions ───
@@ -183,6 +185,50 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
       type: "object" as const,
       properties: { post_id: { type: "string" } },
       required: ["post_id"],
+    },
+  },
+  {
+    name: "generate_image",
+    description: "Gera uma imagem para conteudo social, persiste como media e opcionalmente anexa a um post.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        prompt: { type: "string", description: "Descricao detalhada da imagem desejada." },
+        post_id: { type: "string", description: "Post ao qual a imagem deve ser anexada, se houver." },
+        aspectRatio: { type: "string", enum: ["1:1", "4:5", "9:16", "16:9"] },
+        size: { type: "string", enum: ["1024x1024", "1024x1536", "1536x1024"] },
+        quality: { type: "string", enum: ["low", "medium", "high"] },
+        fileName: { type: "string" },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "generate_video",
+    description: "Gera um video curto para conteudo social, persiste como media e opcionalmente anexa a um post.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        prompt: { type: "string", description: "Descricao detalhada do video desejado." },
+        post_id: { type: "string", description: "Post ao qual o video deve ser anexado, se houver." },
+        aspectRatio: { type: "string", enum: ["1:1", "9:16", "16:9"] },
+        size: { type: "string", enum: ["1024x1024", "720x1280", "1280x720"] },
+        durationSeconds: { type: "number", minimum: 2, maximum: 12 },
+        fileName: { type: "string" },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "check_generated_video",
+    description: "Consulta o status de um video gerado por provedor externo e atualiza a media persistida.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        media_id: { type: "string" },
+        provider_video_id: { type: "string" },
+      },
+      required: ["media_id"],
     },
   },
   {

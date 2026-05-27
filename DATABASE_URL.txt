@@ -1,1 +1,1 @@
-postgresql://dev:11112006phr@localhost:5432/viralyzer
+postgresql://dev:11112006phr@127.0.0.1:15432/viralyzer

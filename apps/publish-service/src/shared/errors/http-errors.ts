@@ -1,30 +1,14 @@
-import { HTTPError } from "fastify"
+export class AppError extends Error {
+  public code: string
+  public statusCode: number
+  public details?: Record<string, unknown>
 
-export class AppError extends HTTPError {
-  constructor(
-    statusCode: number,
-    public code: string,
-    message: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(statusCode, message)
-    this.name = "AppError"
+  constructor(statusCode: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.statusCode = statusCode
     this.code = code
-    ;(this as any)._details = details
-  }
-
-  get details() {
-    return (this as any)._details
-  }
-
-  toJSON() {
-    return {
-      error: {
-        code: this.code,
-        message: this.message,
-        ...(this.details && { details: this.details }),
-      },
-    }
+    this.details = details
+    this.name = "AppError"
   }
 }
 

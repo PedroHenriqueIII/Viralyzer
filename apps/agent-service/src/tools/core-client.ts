@@ -8,9 +8,9 @@ export type CoreClientOptions = {
 }
 
 export class CoreClient {
-  constructor(private opts: CoreClientOptions) {}
+  constructor(public opts: CoreClientOptions) {}
 
-  private async req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const url = `${this.opts.baseUrl}${path}`
     const headers: Record<string, string> = { "Content-Type": "application/json" }
     if (this.opts.token) headers["Authorization"] = `Bearer ${this.opts.token}`
@@ -27,8 +27,8 @@ export class CoreClient {
     return res.json()
   }
 
-  get<T = any>(path: string) { return this.req<T>("GET", path) }
-  post<T = any>(path: string, body: unknown) { return this.req<T>("POST", path, body) }
-  patch<T = any>(path: string, body: unknown) { return this.req<T>("PATCH", path, body) }
-  delete<T = any>(path: string) { return this.req<T>("DELETE", path) }
+  get<T = any>(path: string) { return this.request<T>("GET", path) }
+  post<T = any>(path: string, body: unknown) { return this.request<T>("POST", path, body) }
+  patch<T = any>(path: string, body: unknown) { return this.request<T>("PATCH", path, body) }
+  delete<T = any>(path: string) { return this.request<T>("DELETE", path) }
 }

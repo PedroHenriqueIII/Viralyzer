@@ -3,10 +3,12 @@
 .env.*
 !.env.example
 node_modules
+.turbo
 .next
 out
 dist
 build
+*.tsbuildinfo
 
 # Data
 *.db

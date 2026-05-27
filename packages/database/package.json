@@ -9,7 +9,9 @@
     "seed": "tsx prisma/seed.ts"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.json",
     "db:generate": "prisma generate",
+    "db:baseline:init": "prisma migrate resolve --applied 20260524000000_init",
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev",

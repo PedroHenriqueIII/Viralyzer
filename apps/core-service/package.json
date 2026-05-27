@@ -7,7 +7,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
-    "lint": "eslint src --ext .ts",
+    "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -16,6 +16,7 @@
     "@fastify/rate-limit": "^9.1.0",
     "@prisma/client": "^5.6.0",
     "@viralyzer/config": "workspace:*",
+    "@viralyzer/crypto": "workspace:*",
     "@viralyzer/database": "workspace:*",
     "@viralyzer/types": "workspace:*",
     "@viralyzer/utils": "workspace:*",

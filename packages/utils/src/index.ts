@@ -39,3 +39,18 @@ export function pick<T extends object, K extends keyof T>(obj: T, keys: K[]): Pi
   }
   return result
 }
+
+export type MemberRole = "OWNER" | "ADMIN" | "EDITOR" | "REVIEWER" | "CLIENT" | "VIEWER"
+
+export const rolePermissions: Record<MemberRole, number> = {
+  OWNER: 0xffff,
+  ADMIN: 0xffff,
+  EDITOR: 0x0fff,
+  REVIEWER: 0x00ff,
+  CLIENT: 0x003f,
+  VIEWER: 0x0001,
+}
+
+export function canRole(role: string | undefined, allowed: MemberRole[]): boolean {
+  return Boolean(role && allowed.includes(role as MemberRole))
+}

@@ -3,13 +3,14 @@ import cors from "@fastify/cors"
 import jwt from "@fastify/jwt"
 import rateLimit from "@fastify/rate-limit"
 import fp from "fastify-plugin"
-import { prisma } from "@viralyzer/database"
 import { env } from "./config/env.js"
+import { prisma } from "@viralyzer/database"
 import postsRoutes from "./modules/posts/posts.routes.js"
 import organizationsRoutes from "./modules/organizations/organizations.routes.js"
 import instagramRoutes from "./modules/instagram-accounts/instagram-accounts.routes.js"
 import brandRoutes from "./modules/brand-profiles/brand-profiles.routes.js"
 import calendarRoutes from "./modules/calendar/calendar.routes.js"
+import llmIntegrationsRoutes from "./modules/llm-integrations/llm-integrations.routes.js"
 
 interface JwtPayload {
   sub: string
@@ -28,6 +29,7 @@ const fastify = Fastify({
   logger: env.NODE_ENV === "development" ? true : { level: "info" },
   disableRequestLogging: env.NODE_ENV === "test",
 })
+const metrics = { requests: 0, errors: 0, startedAt: new Date().toISOString() }
 
 // ─── Prisma Plugin ───
 await fastify.register(fp(async (instance) => {
@@ -39,7 +41,7 @@ await fastify.register(fp(async (instance) => {
 
 // ─── JWT Plugin ───
 await fastify.register(jwt, {
-  secret: env.INTERNAL_SERVICE_TOKEN.slice(0, 32),
+  secret: env.JWT_SECRET,
 })
 
 // ─── Auth Middleware Plugin ───
@@ -66,6 +68,10 @@ await fastify.register(fp(async (instance) => {
 // ─── CORS & Rate Limit ───
 await fastify.register(cors, { origin: true, credentials: true })
 await fastify.register(rateLimit, { max: 500, timeWindow: "1 minute" })
+fastify.addHook("onResponse", async (_request, reply) => {
+  metrics.requests += 1
+  if (reply.statusCode >= 500) metrics.errors += 1
+})
 
 // ─── Health ───
 fastify.get("/health", async () => ({
@@ -73,6 +79,7 @@ fastify.get("/health", async () => ({
   service: "core-service",
   timestamp: new Date().toISOString(),
 }))
+fastify.get("/metrics", async () => ({ data: metrics }))
 
 // ─── Protected Routes ───
 await fastify.register(async (instance) => {
@@ -94,6 +101,7 @@ await fastify.register(async (instance) => {
   await instance.register(instagramRoutes)
   await instance.register(brandRoutes)
   await instance.register(calendarRoutes)
+  await instance.register(llmIntegrationsRoutes)
 }, { prefix: "/api/v1" })
 
 // ─── Error Handler ───

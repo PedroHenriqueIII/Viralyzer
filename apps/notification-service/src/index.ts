@@ -4,6 +4,7 @@ import { Resend } from "resend"
 
 const resend = new Resend(process.env.RESEND_API_KEY || "")
 const connection = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379")
+const workerOptions = { connection, concurrency: 5, skipVersionCheck: true }
 
 type NotificationJob = {
   event: "publish_success" | "publish_failure" | "token_expiring" | "post_approved" | "invite"
@@ -62,7 +63,7 @@ const notificationWorker = new Worker<NotificationJob>(
     })
     console.log(`[notification] enviado: ${event} → ${email.to}`)
   },
-  { connection, concurrency: 5 },
+  workerOptions as any,
 )
 
 notificationWorker.on("failed", (job, err) => {

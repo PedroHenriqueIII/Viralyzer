@@ -2,17 +2,150 @@ import Fastify from "fastify"
 import cors from "@fastify/cors"
 import rateLimit from "@fastify/rate-limit"
 import { prisma } from "@viralyzer/database"
-import { decryptToken } from "@viralyzer/crypto"
+import { decryptToken, encryptToken } from "@viralyzer/crypto"
 import { env } from "./config/env.js"
 import { Errors } from "./shared/errors/http-errors.js"
+import { Queue } from "bullmq"
+import Redis from "ioredis"
 
 const fastify = Fastify({ logger: env.NODE_ENV === "development" })
+const connection = new Redis(env.REDIS_URL)
+const notificationQueue = new Queue("notification-queue", { connection, skipVersionCheck: true } as any)
+const metrics = { requests: 0, errors: 0, startedAt: new Date().toISOString() }
 
-await fastify.register(cors, { origin: true })
+fastify.addHook("onClose", async () => {
+  await notificationQueue.close()
+  connection.disconnect()
+})
+
+fastify.addHook("onResponse", async (_request, reply) => {
+  metrics.requests += 1
+  if (reply.statusCode >= 500) metrics.errors += 1
+})
+
+await fastify.register(cors, { origin: true, credentials: true })
 
 await fastify.register(rateLimit, { max: 100, timeWindow: "1 minute" })
 
 fastify.get("/health", async () => ({ status: "ok", service: "publish-service" }))
+fastify.get("/metrics", async () => ({ data: metrics }))
+
+fastify.get("/instagram/oauth/start", async (request) => {
+  const query = request.query as { organizationId?: string; workspaceId?: string }
+  if (!env.META_APP_ID || !env.META_REDIRECT_URI) {
+    return { data: { mode: "not_configured", message: "Configure META_APP_ID e META_REDIRECT_URI para conectar Instagram." } }
+  }
+  const state = Buffer.from(JSON.stringify(query)).toString("base64url")
+  const url = new URL("https://www.facebook.com/dialog/oauth")
+  url.searchParams.set("client_id", env.META_APP_ID)
+  url.searchParams.set("redirect_uri", env.META_REDIRECT_URI)
+  url.searchParams.set("state", state)
+  url.searchParams.set("scope", "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement")
+  return { data: { url: url.toString() } }
+})
+
+fastify.get("/instagram/oauth/callback", async (request, reply) => {
+  const query = request.query as { code?: string; state?: string; error?: string; error_description?: string }
+  if (query.error) {
+    return reply.status(400).send({
+      error: {
+        code: "META_OAUTH_ERROR",
+        message: query.error_description || query.error,
+      },
+    })
+  }
+
+  if (!query.code || !query.state) {
+    return reply.status(400).send({ error: { code: "INVALID_CALLBACK", message: "Callback Meta sem code/state" } })
+  }
+
+  if (!env.META_APP_ID || !env.META_APP_SECRET || !env.META_REDIRECT_URI) {
+    return reply.status(503).send({
+      error: { code: "META_NOT_CONFIGURED", message: "Configure META_APP_ID, META_APP_SECRET e META_REDIRECT_URI" },
+    })
+  }
+
+  const state = parseOAuthState(query.state)
+  if (!state.organizationId || !state.workspaceId) {
+    return reply.status(400).send({
+      error: { code: "INVALID_STATE", message: "State OAuth deve conter organizationId e workspaceId" },
+    })
+  }
+
+  const workspace = await prisma.workspace.findFirst({
+    where: { id: state.workspaceId, organizationId: state.organizationId },
+  })
+  if (!workspace) {
+    return reply.status(404).send({ error: { code: "WORKSPACE_NOT_FOUND", message: "Workspace nao encontrado" } })
+  }
+
+  const shortToken = await fetchMeta<{ access_token: string; expires_in?: number }>("/oauth/access_token", {
+    client_id: env.META_APP_ID,
+    client_secret: env.META_APP_SECRET,
+    redirect_uri: env.META_REDIRECT_URI,
+    code: query.code,
+  })
+
+  const longToken = await fetchMeta<{ access_token: string; expires_in?: number }>("/oauth/access_token", {
+    grant_type: "fb_exchange_token",
+    client_id: env.META_APP_ID,
+    client_secret: env.META_APP_SECRET,
+    fb_exchange_token: shortToken.access_token,
+  })
+
+  const pages = await fetchMeta<{ data?: Array<{ id: string; name?: string; access_token?: string }> }>("/me/accounts", {
+    access_token: longToken.access_token,
+  })
+  const page = pages.data?.find((item) => item.access_token)
+  if (!page?.access_token) {
+    return reply.status(422).send({
+      error: { code: "NO_FACEBOOK_PAGE", message: "Nenhuma pagina Facebook com token foi retornada pela Meta" },
+    })
+  }
+
+  const pageDetails = await fetchMeta<{ instagram_business_account?: { id: string } }>(`/${page.id}`, {
+    fields: "instagram_business_account",
+    access_token: page.access_token,
+  })
+  const igId = pageDetails.instagram_business_account?.id
+  if (!igId) {
+    return reply.status(422).send({
+      error: { code: "NO_INSTAGRAM_ACCOUNT", message: "Pagina nao possui Instagram Business/Creator vinculado" },
+    })
+  }
+
+  const ig = await fetchMeta<{ id: string; username?: string; name?: string; profile_picture_url?: string }>(`/${igId}`, {
+    fields: "id,username,name,profile_picture_url",
+    access_token: page.access_token,
+  })
+
+  const expiresIn = longToken.expires_in ?? 60 * 24 * 60 * 60
+  const account = await prisma.instagramAccount.upsert({
+    where: { workspaceId: workspace.id },
+    update: {
+      username: ig.username || ig.id,
+      displayName: ig.name || ig.username || page.name || ig.id,
+      profilePictureUrl: ig.profile_picture_url,
+      externalAccountId: ig.id,
+      accessTokenEncrypted: encryptToken(page.access_token),
+      tokenExpiresAt: new Date(Date.now() + expiresIn * 1000),
+      status: "ACTIVE",
+    },
+    create: {
+      organizationId: workspace.organizationId,
+      workspaceId: workspace.id,
+      username: ig.username || ig.id,
+      displayName: ig.name || ig.username || page.name || ig.id,
+      profilePictureUrl: ig.profile_picture_url,
+      externalAccountId: ig.id,
+      accessTokenEncrypted: encryptToken(page.access_token),
+      tokenExpiresAt: new Date(Date.now() + expiresIn * 1000),
+      status: "ACTIVE",
+    },
+  })
+
+  return { data: account }
+})
 
 /**
  * POST /publish/:postId
@@ -56,7 +189,9 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
   // 2. Descriptografa access token
   let accessToken: string
   try {
-    accessToken = decryptToken(instagramAccount.accessTokenEncrypted)
+    accessToken = instagramAccount.accessTokenEncrypted.startsWith("dev:")
+      ? instagramAccount.accessTokenEncrypted
+      : decryptToken(instagramAccount.accessTokenEncrypted)
   } catch {
     await prisma.post.update({
       where: { id: postId },
@@ -83,6 +218,38 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
   })
 
   try {
+    const shouldSimulate = accessToken.startsWith("dev:") || env.META_GRAPH_BASE_URL.includes("example.com")
+
+    if (shouldSimulate) {
+      const updated = await prisma.post.update({
+        where: { id: postId },
+        data: {
+          status: "PUBLISHED",
+          publishedAt: new Date(),
+          externalPostId: `dev_${postId}`,
+          failureReason: null,
+        },
+      })
+      await prisma.publishLog.create({
+        data: {
+          postId,
+          instagramAccountId: instagramAccount.id,
+          status: "SUCCESS",
+          externalPostId: `dev_${postId}`,
+          attemptNumber: 1,
+        },
+      })
+      await enqueueNotification("publish-success", {
+        event: "publish_success",
+        payload: {
+          postId,
+          postTitle: post.title,
+          username: instagramAccount.username,
+        },
+      })
+      return { data: updated, meta: { simulated: true } }
+    }
+
     // 4. Upload de mídia + Publicação via Meta API
     // Em produção: usar service worker HTTP para Meta
     const igUserId = instagramAccount.externalAccountId
@@ -151,6 +318,15 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
         attemptNumber: 1,
       },
     })
+    await enqueueNotification("publish-success", {
+      event: "publish_success",
+      payload: {
+        postId,
+        postTitle: post.title,
+        username: instagramAccount.username,
+        externalPostId: updated.externalPostId,
+      },
+    })
 
     return { data: updated }
 
@@ -166,6 +342,15 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
         errorMessage: error.message,
         errorCode: "PUBLISH_FAILED",
         attemptNumber: 1,
+      },
+    })
+    await enqueueNotification("publish-failure", {
+      event: "publish_failure",
+      payload: {
+        postId,
+        postTitle: post.title,
+        reason: error.message,
+        username: instagramAccount.username,
       },
     })
     if (startedByOther) {
@@ -195,6 +380,36 @@ fastify.get<{Params: {postId: string}}>("/publish/logs/:postId", async (request)
 })
 
 // ─── Error Handler ───
+function parseOAuthState(raw: string): { organizationId?: string; workspaceId?: string } {
+  try {
+    return JSON.parse(Buffer.from(raw, "base64url").toString("utf8"))
+  } catch {
+    return {}
+  }
+}
+
+async function fetchMeta<T>(path: string, params: Record<string, string>): Promise<T> {
+  const url = new URL(`${env.META_GRAPH_BASE_URL}${path}`)
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(key, value)
+  }
+
+  const response = await fetch(url)
+  const body = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    throw new Error(`Meta API ${path} failed: ${JSON.stringify(body)}`)
+  }
+  return body as T
+}
+
+async function enqueueNotification(name: string, data: unknown) {
+  try {
+    await notificationQueue.add(name, data)
+  } catch (error) {
+    fastify.log.warn({ err: error }, "notification queue unavailable; skipping enqueue in local mode")
+  }
+}
+
 fastify.setErrorHandler((error, request, reply) => {
   reply.status(error.statusCode || 500).send({ error: { code: error.code || "INTERNAL_ERROR", message: error.message } })
 })
