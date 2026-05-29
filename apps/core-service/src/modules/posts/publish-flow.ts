@@ -11,6 +11,16 @@ export type PublishJobPayload = {
   requestedByUserId?: string
 }
 
+export class PublishQueueError extends Error {
+  details: Record<string, unknown>
+
+  constructor(message: string, details: Record<string, unknown> = {}) {
+    super(message)
+    this.name = "PublishQueueError"
+    this.details = details
+  }
+}
+
 export async function loadPublishablePost(prisma: PrismaClient, postId: string, organizationId: string) {
   return prisma.post.findFirst({
     where: { id: postId, organizationId },
@@ -77,20 +87,51 @@ export function validatePostPublishPayload(post: NonNullable<PublishablePost>, p
 }
 
 export async function enqueuePublishJob(input: PublishJobPayload) {
-  const response = await fetch(`${env.SCHEDULER_WORKER_URL.replace(/\/+$/, "")}/publish-jobs`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-internal-token": env.INTERNAL_SERVICE_TOKEN,
-    },
-    body: JSON.stringify(input),
-  })
+  const schedulerUrl = env.SCHEDULER_WORKER_URL.replace(/\/+$/, "")
+  let response: Response
+  try {
+    response = await fetch(`${schedulerUrl}/publish-jobs`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-internal-token": env.INTERNAL_SERVICE_TOKEN,
+      },
+      body: JSON.stringify(input),
+    })
+  } catch (error) {
+    throw new PublishQueueError(
+      `Scheduler worker indisponivel em ${schedulerUrl}. Inicie o scheduler-worker e confirme que o Redis 7 do Docker esta ativo.`,
+      {
+        schedulerWorkerUrl: schedulerUrl,
+        command: "pnpm.cmd --filter @viralyzer/scheduler-worker dev",
+        redis: redactUrl(env.REDIS_URL),
+        cause: error instanceof Error ? error.message : "fetch failed",
+      },
+    )
+  }
   const body = await response.json().catch(() => ({}))
   if (!response.ok || body.error) {
     const message = body.error?.message || `Scheduler retornou ${response.status}`
-    throw new Error(message)
+    throw new PublishQueueError(message, {
+      schedulerWorkerUrl: schedulerUrl,
+      command: "pnpm.cmd --filter @viralyzer/scheduler-worker dev",
+      redis: redactUrl(env.REDIS_URL),
+      schedulerStatus: response.status,
+      schedulerError: body.error,
+    })
   }
   return body.data as { jobId: string; queued: boolean; delayedUntil?: string | null }
+}
+
+function redactUrl(value: string) {
+  try {
+    const url = new URL(value)
+    if (url.password) url.password = "***"
+    if (url.username) url.username = "***"
+    return url.toString()
+  } catch {
+    return value.replace(/:\/\/([^:@]+):([^@]+)@/, "://***:***@")
+  }
 }
 
 export async function recordAudit(

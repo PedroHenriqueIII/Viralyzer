@@ -302,8 +302,10 @@ const planMonthlyPostLimits: Record<string, number | null> = {
 
 function errorMessage(error: unknown) {
   if (typeof error === "object" && error && "response" in error) {
-    const response = (error as { response?: { data?: { error?: { message?: string } } } }).response
-    return response?.data?.error?.message ?? "A requisicao falhou."
+    const response = (error as { response?: { data?: { error?: { message?: string; details?: Record<string, unknown> } } } }).response
+    const apiError = response?.data?.error
+    const hint = typeof apiError?.details?.command === "string" ? ` Rode: ${apiError.details.command}` : ""
+    return apiError?.message ? `${apiError.message}${hint}` : "A requisicao falhou."
   }
   if (error instanceof Error) return error.message
   return "A requisicao falhou."

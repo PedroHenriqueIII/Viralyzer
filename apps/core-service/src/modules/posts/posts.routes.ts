@@ -7,6 +7,7 @@ import {
   enqueuePublishJob,
   loadPublishablePost,
   nextQueuedStatus,
+  PublishQueueError,
   recordAudit,
   validatePostPublishPayload,
 } from "./publish-flow.js"
@@ -101,6 +102,18 @@ function validationError(reply: any, error: z.ZodError) {
       code: "VALIDATION_ERROR",
       message: "Dados invalidos",
       details: error.flatten(),
+    },
+  })
+}
+
+function publishQueueUnavailable(reply: any, error: unknown) {
+  const message = error instanceof Error ? error.message : "Fila indisponivel"
+  const details = error instanceof PublishQueueError ? error.details : undefined
+  return reply.status(503).send({
+    error: {
+      code: "PUBLISH_QUEUE_UNAVAILABLE",
+      message,
+      ...(details ? { details } : {}),
     },
   })
 }
@@ -317,7 +330,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
           requestedByUserId: (request as any).user.sub,
         })
       } catch (error) {
-        return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+        return publishQueueUnavailable(reply, error)
       }
       data = {
         ...data,
@@ -383,7 +396,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
         requestedByUserId: user.sub,
       })
     } catch (error) {
-      return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+      return publishQueueUnavailable(reply, error)
     }
 
     const now = new Date()
@@ -434,7 +447,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
         requestedByUserId: (request as any).user.sub,
       })
     } catch (error) {
-      return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+      return publishQueueUnavailable(reply, error)
     }
     const post = await fastify.prisma.post.update({
       where: { id: postId },
