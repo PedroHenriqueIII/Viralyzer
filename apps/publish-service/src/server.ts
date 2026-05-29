@@ -30,6 +30,63 @@ await fastify.register(rateLimit, { max: 100, timeWindow: "1 minute" })
 fastify.get("/health", async () => ({ status: "ok", service: "publish-service" }))
 fastify.get("/metrics", async () => ({ data: metrics }))
 
+function requireInternalToken(request: any, reply: any) {
+  const token = request.headers["x-internal-token"]
+  if (token !== env.INTERNAL_SERVICE_TOKEN) {
+    reply.status(401).send({ error: { code: "UNAUTHORIZED", message: "Token interno invalido" } })
+    return false
+  }
+  return true
+}
+
+function buildPublishPayload(post: any) {
+  const mediaFromRecords = (post.mediaFiles ?? []).map((media: any) => ({
+    kind: String(media.mimeType ?? "").startsWith("video/") ? "video" : "image",
+    url: media.url,
+    mimeType: media.mimeType,
+  }))
+  const mediaFromUrls = (post.mediaUrls ?? []).map((url: string) => {
+    const videoLike = post.contentType === "REELS" || post.contentType === "STORY" || /\.(mp4|mov|webm)(\?|$)/i.test(url)
+    return { kind: videoLike ? "video" : "image", url, mimeType: videoLike ? "video/mp4" : "image/jpeg" }
+  })
+  return {
+    postId: post.id,
+    workspaceId: post.instagramAccount.workspaceId,
+    instagramAccountId: post.instagramAccountId,
+    postType: String(post.contentType).toLowerCase(),
+    caption: post.caption ?? "",
+    hashtags: post.hashtags ?? [],
+    mentions: post.mentions ?? [],
+    media: mediaFromRecords.length ? mediaFromRecords : mediaFromUrls,
+    scheduledAt: post.scheduledAt?.toISOString?.() ?? post.scheduledAt ?? undefined,
+  }
+}
+
+function validatePayload(post: any, payload: ReturnType<typeof buildPublishPayload>) {
+  if (!payload.media.length) return "Nenhuma midia definida para o post"
+  if ((post.contentType === "REELS" || post.contentType === "STORY") && !payload.media.some((media) => media.kind === "video")) {
+    return "Reels/Story exigem video"
+  }
+  if ((post.contentType === "IMAGE" || post.contentType === "CAROUSEL") && payload.media.some((media) => media.kind !== "image")) {
+    return "Imagem/carrossel exigem midias de imagem"
+  }
+  return null
+}
+
+async function audit(event: string, post: any, status: string, metadata?: unknown) {
+  await prisma.auditLog.create({
+    data: {
+      organizationId: post.organizationId,
+      workspaceId: post.instagramAccount?.workspaceId,
+      event,
+      entityType: "post",
+      entityId: post.id,
+      status,
+      metadata: metadata as any,
+    },
+  }).catch(() => undefined)
+}
+
 fastify.get("/instagram/oauth/start", async (request) => {
   const query = request.query as { organizationId?: string; workspaceId?: string }
   if (!env.META_APP_ID || !env.META_REDIRECT_URI) {
@@ -152,7 +209,11 @@ fastify.get("/instagram/oauth/callback", async (request, reply) => {
  * Called by scheduler-worker (and immediately by post publish-now)
  */
 fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, reply) => {
+  if (!requireInternalToken(request, reply)) return reply
   const { postId } = request.params as { postId: string }
+  const attemptNumber = Math.max(Number(request.headers["x-job-attempt"] ?? 1), 1)
+  const maxAttempts = Math.max(Number(request.headers["x-job-max-attempts"] ?? attemptNumber), attemptNumber)
+  const isFinalAttempt = attemptNumber >= maxAttempts
 
   // 1. Busca post completo (inclui igAccount para access_token)
   const post = await prisma.post.findUnique({
@@ -161,6 +222,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       instagramAccount: {
         select: {
           id: true,
+          workspaceId: true,
           externalAccountId: true,
           accessTokenEncrypted: true,
           tokenExpiresAt: true,
@@ -169,6 +231,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
         },
       },
       organization: true,
+      mediaFiles: true,
     },
   })
 
@@ -183,6 +246,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       where: { id: postId },
       data: { status: "FAILED", failureReason: "Conta desconectada" },
     })
+    await audit("publication_failed", post, "FAILED", { code: "ACCOUNT_DISCONNECTED" })
     return { error: { code: "ACCOUNT_DISCONNECTED", message: "Conta do Instagram desconectada. Re-conecte antes de publicar." } }
   }
 
@@ -197,25 +261,53 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       where: { id: postId },
       data: { status: "FAILED", failureReason: "Falha ao descriptografar token da conta" },
     })
+    await audit("publication_failed", post, "FAILED", { code: "DECRYPT_FAILED" })
     return { error: { code: "DECRYPT_FAILED", message: "Erro ao acessar credenciais da conta" } }
   }
 
   // valida token expirado
   if (instagramAccount.tokenExpiresAt && new Date(instagramAccount.tokenExpiresAt) < new Date()) {
+    await prisma.post.update({
+      where: { id: postId },
+      data: { status: "FAILED", failureReason: "Token expirado" },
+    })
     await prisma.publishLog.create({
       data: {
         postId, instagramAccountId: instagramAccount.id,
         status: "FAILED", errorMessage: "Token expirado", errorCode: "TOKEN_EXPIRED",
       },
     })
+    await audit("publication_failed", post, "FAILED", { code: "TOKEN_EXPIRED" })
     return { error: { code: "TOKEN_EXPIRED", message: "Token do Instagram expirado. Re-conecte a conta." } }
+  }
+
+  const payload = buildPublishPayload(post)
+  const payloadError = validatePayload(post, payload)
+  if (payloadError) {
+    await prisma.post.update({
+      where: { id: postId },
+      data: { status: "FAILED", failureReason: payloadError, publishPayloadJson: payload },
+    })
+    await prisma.publishLog.create({
+      data: {
+        postId,
+        instagramAccountId: instagramAccount.id,
+        status: "FAILED",
+        errorMessage: payloadError,
+        errorCode: "INVALID_PAYLOAD",
+        requestPayload: payload,
+      },
+    })
+    await audit("publication_failed", post, "FAILED", { code: "INVALID_PAYLOAD", payload })
+    return { error: { code: "INVALID_PAYLOAD", message: payloadError } }
   }
 
   // 3. Atualiza status para PUBLISHING
   await prisma.post.update({
     where: { id: postId },
-    data: { status: "PUBLISHING" },
+    data: { status: "PUBLISHING", publishPayloadJson: payload },
   })
+  await audit("publication_started", post, "PUBLISHING", { payload })
 
   try {
     const shouldSimulate = accessToken.startsWith("dev:") || env.META_GRAPH_BASE_URL.includes("example.com")
@@ -236,9 +328,12 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
           instagramAccountId: instagramAccount.id,
           status: "SUCCESS",
           externalPostId: `dev_${postId}`,
-          attemptNumber: 1,
+          attemptNumber,
+          requestPayload: payload,
+          responsePayload: { simulated: true, externalPostId: `dev_${postId}`, attemptNumber },
         },
       })
+      await audit("publication_succeeded", { ...post, instagramAccount }, "PUBLISHED", { simulated: true, attemptNumber })
       await enqueueNotification("publish-success", {
         event: "publish_success",
         payload: {
@@ -256,11 +351,11 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
     let containerId: string
 
     // Cada URL em mediaUrls deve ser pública (R2) antes de enviar para Meta
-    if (!post.mediaUrls?.length) {
-      throw new Error("Nenhuma mídia definida para o post")
+    if (post.contentType !== "IMAGE") {
+      throw new Error("Publicacao real nesta versao suporta apenas IMAGE. Use simulacao/dev para outros tipos.")
     }
 
-    const mediaUrl = post.mediaUrls[0]!  // url pública do R2
+    const mediaUrl = payload.media[0]!.url
 
     // 4a. cria container de mídia
     console.log(`[publish] Criando container para post ${postId}`)
@@ -271,7 +366,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           image_url: mediaUrl,
-          caption: (post.caption ?? "") + (post.mentions?.length ? `\n` + post.mentions.map(m => `@${m}`).join(" ") : ""),
+          caption: payload.caption + (payload.mentions?.length ? `\n` + payload.mentions.map(m => `@${m}`).join(" ") : ""),
           access_token: accessToken,
         }),
       }
@@ -299,7 +394,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       const pubErr = await publishRes.json()
       throw new Error(`Meta API erro publish: ${JSON.stringify(pubErr)}`)
     }
-    await publishRes.json()
+    const publishPayload = await publishRes.json() as { id?: string }
 
     // 5. Atualiza post como PUBLISHED
     const updated = await prisma.post.update({
@@ -307,6 +402,7 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       data: {
         status: "PUBLISHED",
         publishedAt: new Date(),
+        externalPostId: publishPayload.id ?? null,
         failureReason: null,
       },
     })
@@ -315,9 +411,13 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
       data: {
         postId, instagramAccountId: instagramAccount.id,
         status: "SUCCESS",
-        attemptNumber: 1,
+        externalPostId: publishPayload.id,
+        attemptNumber,
+        requestPayload: payload,
+        responsePayload: { status: "published", id: publishPayload.id, attemptNumber },
       },
     })
+    await audit("publication_succeeded", { ...post, instagramAccount }, "PUBLISHED", { externalPostId: updated.externalPostId, attemptNumber })
     await enqueueNotification("publish-success", {
       event: "publish_success",
       payload: {
@@ -331,17 +431,15 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
     return { data: updated }
 
   } catch (error: any) {
-    const startedBy = post.status
-    const startedByOther = startedBy !== "PUBLISHING"
-
-    // se esta foi a primeira tentativa publicação durante ciclo — avisar como UNPUBLISHING
     await prisma.publishLog.create({
       data: {
         postId, instagramAccountId: instagramAccount.id,
         status: "FAILED",
         errorMessage: error.message,
         errorCode: "PUBLISH_FAILED",
-        attemptNumber: 1,
+        attemptNumber,
+        requestPayload: payload,
+        responsePayload: { retryPending: !isFinalAttempt, attemptNumber, maxAttempts },
       },
     })
     await enqueueNotification("publish-failure", {
@@ -353,15 +451,17 @@ fastify.post<{Params: {postId: string}}>("/publish/:postId", async (request, rep
         username: instagramAccount.username,
       },
     })
-    if (startedByOther) {
-      return { error: { code: "PUBLISH_FAILED", message: "Post já foi publicado (outra instância do worker)" } }
-    }
     await prisma.post.update({
       where: { id: postId },
       data: {
-        status: "SCHEDULED",
+        status: isFinalAttempt ? "FAILED" : "QUEUED",
         failureReason: error.message,
       },
+    })
+    await audit(isFinalAttempt ? "publication_failed" : "publication_retry_scheduled", { ...post, instagramAccount }, isFinalAttempt ? "FAILED" : "QUEUED", {
+      error: error.message,
+      attemptNumber,
+      maxAttempts,
     })
     return { error: { code: "PUBLISH_FAILED", message: `Falha ao publicar: ${error.message}` } }
   }

@@ -25,6 +25,7 @@ const envSchema = z.object({
   PORT: z.coerce.number().default(3100),
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
+  INTERNAL_SERVICE_TOKEN: z.string().min(32),
   PUBLISH_SERVICE_URL: z.string().url().default("http://127.0.0.1:3005"),
 })
 

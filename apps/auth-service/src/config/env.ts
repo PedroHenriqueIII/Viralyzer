@@ -30,6 +30,7 @@ const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().default("7d"),
   INTERNAL_SERVICE_TOKEN: z.string().min(32),
   ENCRYPTION_KEY: z.string().min(1),
+  SUPER_ADMIN_EMAILS: z.string().optional().default(""),
 })
 
 export const env = envSchema.parse(process.env)

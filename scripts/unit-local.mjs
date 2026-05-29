@@ -32,6 +32,18 @@ assert.match(migration, /CREATE TABLE "Organization"/)
 assert.match(migration, /CREATE TABLE "MediaFile"/)
 assert.match(migration, /CREATE TABLE "PublishLog"/)
 
+const operationalMigrationPath = "packages/database/prisma/migrations/20260529010000_operational_flow/migration.sql"
+assert.equal(existsSync(operationalMigrationPath), true)
+const operationalMigration = readFileSync(operationalMigrationPath, "utf8")
+assert.match(operationalMigration, /CREATE TABLE "AgentPostProposal"/)
+assert.match(operationalMigration, /CREATE TABLE "AuditLog"/)
+assert.match(operationalMigration, /ADD VALUE 'QUEUED'/)
+
+const schema = readFileSync("packages/database/prisma/schema.prisma", "utf8")
+assert.match(schema, /model AgentPostProposal/)
+assert.match(schema, /model AuditLog/)
+assert.match(schema, /publishPayloadJson/)
+
 const credentials = readFileSync("CREDENCIALS.md", "utf8")
 assert.match(credentials, /Anthropic/)
 assert.match(credentials, /Meta Graph API/)

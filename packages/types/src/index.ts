@@ -2,7 +2,8 @@ export type Plan = "STARTER" | "PRO" | "AGENCY"
 export type MemberRole = "OWNER" | "ADMIN" | "EDITOR" | "REVIEWER" | "CLIENT" | "VIEWER"
 export type AccountStatus = "ACTIVE" | "TOKEN_EXPIRING_SOON" | "TOKEN_EXPIRED" | "DISCONNECTED"
 export type ContentType = "IMAGE" | "CAROUSEL" | "REELS" | "STORY"
-export type PostStatus = "DRAFT" | "PENDING_REVIEW" | "APPROVED" | "SCHEDULED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "CANCELLED" | "ARCHIVED"
+export type PostStatus = "DRAFT" | "PENDING_REVIEW" | "APPROVED" | "SCHEDULED" | "QUEUED" | "PUBLISHING" | "PUBLISHED" | "FAILED" | "CANCELLED" | "ARCHIVED"
+export type AgentPostProposalStatus = "PENDING" | "APPROVED" | "REJECTED" | "SUPERSEDED"
 export type ReferenceType = "TEXT" | "URL" | "IMAGE" | "VIDEO" | "BRIEFING" | "TREND" | "COMPETITOR"
 export type MessageRole = "USER" | "ASSISTANT"
 export type PublishStatus = "SUCCESS" | "FAILED" | "RETRYING"
@@ -95,6 +96,9 @@ export interface Post {
   scheduledAt?: Date | null
   publishedAt?: Date | null
   externalPostId?: string | null
+  publishPayloadJson?: unknown | null
+  lastPublishJobId?: string | null
+  queuedAt?: Date | null
   briefing?: string | null
   callToAction?: string | null
   objective?: string | null
@@ -116,6 +120,49 @@ export interface PostVersion {
   scheduledAt?: Date | null
   changedById: string
   changeReason?: string | null
+  createdAt: Date
+}
+
+export interface AgentPostProposal {
+  id: string
+  organizationId: string
+  workspaceId: string
+  conversationId: string
+  messageId?: string | null
+  userId: string
+  instagramAccountId?: string | null
+  createdPostId?: string | null
+  status: AgentPostProposalStatus
+  title?: string | null
+  contentType: ContentType
+  caption?: string | null
+  hashtags: string[]
+  mentions: string[]
+  mediaUrls: string[]
+  imagePrompt?: string | null
+  videoPrompt?: string | null
+  referenceBrief?: unknown | null
+  briefing?: string | null
+  callToAction?: string | null
+  objective?: string | null
+  scheduledAt?: Date | null
+  payload: unknown
+  approvedAt?: Date | null
+  rejectedAt?: Date | null
+  createdAt: Date
+  updatedAt: Date
+}
+
+export interface AuditLog {
+  id: string
+  organizationId?: string | null
+  workspaceId?: string | null
+  userId?: string | null
+  event: string
+  entityType: string
+  entityId?: string | null
+  status?: string | null
+  metadata?: unknown | null
   createdAt: Date
 }
 

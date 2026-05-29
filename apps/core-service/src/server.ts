@@ -11,10 +11,11 @@ import instagramRoutes from "./modules/instagram-accounts/instagram-accounts.rou
 import brandRoutes from "./modules/brand-profiles/brand-profiles.routes.js"
 import calendarRoutes from "./modules/calendar/calendar.routes.js"
 import llmIntegrationsRoutes from "./modules/llm-integrations/llm-integrations.routes.js"
+import superAdminRoutes from "./modules/super-admin/super-admin.routes.js"
 
 interface JwtPayload {
   sub: string
-  organizationId: string
+  organizationId?: string | null
   role: string
 }
 
@@ -80,6 +81,11 @@ fastify.get("/health", async () => ({
   timestamp: new Date().toISOString(),
 }))
 fastify.get("/metrics", async () => ({ data: metrics }))
+
+await fastify.register(async (instance) => {
+  instance.addHook("onRequest", instance.authenticate)
+  await instance.register(superAdminRoutes)
+}, { prefix: "/api/v1" })
 
 // ─── Protected Routes ───
 await fastify.register(async (instance) => {

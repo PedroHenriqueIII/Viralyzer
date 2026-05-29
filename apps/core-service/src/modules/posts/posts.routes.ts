@@ -2,6 +2,14 @@ import type { FastifyInstance } from "fastify"
 import type { Prisma } from "@prisma/client"
 import { z } from "zod"
 import { canRole, type MemberRole } from "@viralyzer/utils"
+import {
+  buildPostPublishPayload,
+  enqueuePublishJob,
+  loadPublishablePost,
+  nextQueuedStatus,
+  recordAudit,
+  validatePostPublishPayload,
+} from "./publish-flow.js"
 
 const createPostSchema = z.object({
   instagramAccountId: z.string().min(1),
@@ -12,6 +20,9 @@ const createPostSchema = z.object({
   mentions: z.array(z.string()).default([]),
   location: z.string().optional(),
   mediaUrls: z.array(z.string()).default([]),
+  imagePrompt: z.string().optional(),
+  videoPrompt: z.string().optional(),
+  referenceBrief: z.any().optional(),
   briefing: z.string().optional(),
   callToAction: z.string().optional(),
   objective: z.string().optional(),
@@ -24,7 +35,10 @@ const updatePostSchema = z.object({
   mentions: z.array(z.string()).optional(),
   location: z.string().optional(),
   mediaUrls: z.array(z.string()).optional(),
-  status: z.enum(["DRAFT", "PENDING_REVIEW", "APPROVED", "SCHEDULED", "PUBLISHING", "PUBLISHED", "FAILED", "CANCELLED", "ARCHIVED"]).optional(),
+  imagePrompt: z.string().optional(),
+  videoPrompt: z.string().optional(),
+  referenceBrief: z.any().optional(),
+  status: z.enum(["DRAFT", "PENDING_REVIEW", "APPROVED", "SCHEDULED", "QUEUED", "PUBLISHING", "PUBLISHED", "FAILED", "CANCELLED", "ARCHIVED"]).optional(),
   scheduledAt: z.coerce.date().optional(),
   failureReason: z.string().optional(),
   approvedById: z.string().optional(),
@@ -60,6 +74,9 @@ function normalizePostBody(input: unknown): unknown {
   const body = { ...((input ?? {}) as Record<string, unknown>) }
   body.contentType ??= normalizeEnum(body.content_type)
   body.mediaUrls ??= body.media_urls
+  body.imagePrompt ??= body.image_prompt
+  body.videoPrompt ??= body.video_prompt
+  body.referenceBrief ??= body.reference_brief
   body.scheduledAt ??= body.scheduled_at
   body.callToAction ??= body.call_to_action
   body.failureReason ??= body.failure_reason
@@ -115,7 +132,16 @@ export default async function postsRoutes(fastify: FastifyInstance) {
     }
 
     const [data, total] = await Promise.all([
-      fastify.prisma.post.findMany({ where, skip: offset, take: limit, orderBy: { createdAt: "desc" } }),
+      fastify.prisma.post.findMany({
+        where,
+        skip: offset,
+        take: limit,
+        orderBy: { createdAt: "desc" },
+        include: {
+          instagramAccount: { select: { id: true, username: true, displayName: true } },
+          mediaFiles: true,
+        },
+      }),
       fastify.prisma.post.count({ where }),
     ])
 
@@ -173,7 +199,7 @@ export default async function postsRoutes(fastify: FastifyInstance) {
         ...body,
         organizationId,
         createdById: user.sub,
-        status: body.scheduledAt ? "SCHEDULED" : "DRAFT",
+        status: "DRAFT",
       },
       include: { instagramAccount: true },
     } as any)
@@ -188,6 +214,15 @@ export default async function postsRoutes(fastify: FastifyInstance) {
         changedById: user.sub,
         changeReason: "Criação do post",
       },
+    })
+    await recordAudit(fastify.prisma, {
+      organizationId,
+      workspaceId: (post as any).instagramAccount?.workspaceId,
+      userId: user.sub,
+      event: "post_created",
+      entityType: "post",
+      entityId: post.id,
+      status: post.status,
     })
 
     return { data: post }
@@ -260,15 +295,50 @@ export default async function postsRoutes(fastify: FastifyInstance) {
       return reply.status(400).send({ error: { code: "INVALID_DATE", message: "Data de agendamento inválida" } })
     }
 
-    const updated = await fastify.prisma.post.updateMany({
-      where: { id: postId, organizationId },
-      data: { status: "SCHEDULED", scheduledAt },
-    })
-
-    if (updated.count === 0) {
+    const existing = await loadPublishablePost(fastify.prisma, postId, organizationId)
+    if (!existing) {
       return reply.status(404).send({ error: { code: "POST_NOT_FOUND", message: `Post ${postId} não encontrado` } })
     }
-    const post = await fastify.prisma.post.findUnique({ where: { id: postId } })
+
+    let data: Prisma.PostUpdateInput = { scheduledAt }
+    let job: Awaited<ReturnType<typeof enqueuePublishJob>> | null = null
+    if (["APPROVED", "SCHEDULED"].includes(existing.status)) {
+      const payload = buildPostPublishPayload({ ...existing, scheduledAt } as any)
+      const validation = validatePostPublishPayload(existing, payload)
+      if (!validation.ok) {
+        return reply.status(422).send({ error: { code: "PUBLISH_VALIDATION_FAILED", message: "Post invalido para publicacao", details: validation.errors } })
+      }
+      try {
+        job = await enqueuePublishJob({
+          postId: existing.id,
+          workspaceId: existing.instagramAccount.workspaceId,
+          instagramAccountId: existing.instagramAccountId,
+          scheduledAt: scheduledAt.toISOString(),
+          requestedByUserId: (request as any).user.sub,
+        })
+      } catch (error) {
+        return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+      }
+      data = {
+        ...data,
+        status: nextQueuedStatus(scheduledAt),
+        publishPayloadJson: payload as any,
+        lastPublishJobId: job.jobId,
+        queuedAt: new Date(),
+      }
+    }
+
+    const post = await fastify.prisma.post.update({ where: { id: postId }, data })
+    await recordAudit(fastify.prisma, {
+      organizationId,
+      workspaceId: existing.instagramAccount.workspaceId,
+      userId: (request as any).user.sub,
+      event: job ? "publication_job_created" : "post_scheduled",
+      entityType: "post",
+      entityId: postId,
+      status: post.status,
+      metadata: job ? { job, scheduledAt } : { scheduledAt },
+    })
     return { data: post }
   })
 
@@ -293,18 +363,52 @@ export default async function postsRoutes(fastify: FastifyInstance) {
     if (!hasRole(request, ["OWNER", "ADMIN", "REVIEWER", "CLIENT"])) return forbidden(reply)
     const { postId } = request.params as { postId: string }
     const { organizationId, user } = request as any
-    const now = new Date()
-
-    const { count } = await fastify.prisma.post.updateMany({
-      where: { id: postId, organizationId },
-      data: { status: "APPROVED", approvedById: user.sub, approvedAt: now },
-    })
-
-    if (count === 0) {
+    const existing = await loadPublishablePost(fastify.prisma, postId, organizationId)
+    if (!existing) {
       return reply.status(404).send({ error: { code: "POST_NOT_FOUND", message: `Post ${postId} não encontrado` } })
     }
-    const post = await fastify.prisma.post.findUnique({ where: { id: postId } })
-    return { data: post }
+    const payload = buildPostPublishPayload(existing)
+    const validation = validatePostPublishPayload(existing, payload)
+    if (!validation.ok) {
+      return reply.status(422).send({ error: { code: "PUBLISH_VALIDATION_FAILED", message: "Post invalido para publicacao", details: validation.errors } })
+    }
+
+    let job: Awaited<ReturnType<typeof enqueuePublishJob>>
+    try {
+      job = await enqueuePublishJob({
+        postId: existing.id,
+        workspaceId: existing.instagramAccount.workspaceId,
+        instagramAccountId: existing.instagramAccountId,
+        scheduledAt: existing.scheduledAt?.toISOString(),
+        requestedByUserId: user.sub,
+      })
+    } catch (error) {
+      return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+    }
+
+    const now = new Date()
+    const post = await fastify.prisma.post.update({
+      where: { id: postId },
+      data: {
+        status: nextQueuedStatus(existing.scheduledAt),
+        approvedById: user.sub,
+        approvedAt: now,
+        publishPayloadJson: payload as any,
+        lastPublishJobId: job.jobId,
+        queuedAt: now,
+      },
+    })
+    await recordAudit(fastify.prisma, {
+      organizationId,
+      workspaceId: existing.instagramAccount.workspaceId,
+      userId: user.sub,
+      event: "post_approved",
+      entityType: "post",
+      entityId: postId,
+      status: post.status,
+      metadata: { job, payload },
+    })
+    return { data: post, meta: { job } }
   })
 
   fastify.post("/posts/:postId/publish-now", async (request, reply) => {
@@ -312,16 +416,47 @@ export default async function postsRoutes(fastify: FastifyInstance) {
     const { postId } = request.params as { postId: string }
     const { organizationId } = request as any
 
-    const { count } = await fastify.prisma.post.updateMany({
-      where: { id: postId, organizationId, status: { in: ["SCHEDULED", "APPROVED"] } },
-      data: { status: "PUBLISHING" },
-    })
-
-    if (count === 0) {
+    const existing = await loadPublishablePost(fastify.prisma, postId, organizationId)
+    if (!existing || !["APPROVED", "SCHEDULED", "FAILED"].includes(existing.status)) {
       return reply.status(400).send({ error: { code: "POST_CANNOT_PUBLISH", message: "Post não encontrado ou não pode ser publicado" } })
     }
-    const post = await fastify.prisma.post.findUnique({ where: { id: postId } })
-    return { data: post }
+    const payload = buildPostPublishPayload(existing)
+    const validation = validatePostPublishPayload(existing, payload)
+    if (!validation.ok) {
+      return reply.status(422).send({ error: { code: "PUBLISH_VALIDATION_FAILED", message: "Post invalido para publicacao", details: validation.errors } })
+    }
+    let job: Awaited<ReturnType<typeof enqueuePublishJob>>
+    try {
+      job = await enqueuePublishJob({
+        postId: existing.id,
+        workspaceId: existing.instagramAccount.workspaceId,
+        instagramAccountId: existing.instagramAccountId,
+        requestedByUserId: (request as any).user.sub,
+      })
+    } catch (error) {
+      return reply.status(503).send({ error: { code: "PUBLISH_QUEUE_UNAVAILABLE", message: error instanceof Error ? error.message : "Fila indisponivel" } })
+    }
+    const post = await fastify.prisma.post.update({
+      where: { id: postId },
+      data: {
+        status: "QUEUED",
+        scheduledAt: null,
+        publishPayloadJson: payload as any,
+        lastPublishJobId: job.jobId,
+        queuedAt: new Date(),
+      },
+    })
+    await recordAudit(fastify.prisma, {
+      organizationId,
+      workspaceId: existing.instagramAccount.workspaceId,
+      userId: (request as any).user.sub,
+      event: "publication_job_created",
+      entityType: "post",
+      entityId: postId,
+      status: post.status,
+      metadata: { job, immediate: true },
+    })
+    return { data: post, meta: { job } }
   })
 
   fastify.get("/posts/:postId/versions", async (request, reply) => {

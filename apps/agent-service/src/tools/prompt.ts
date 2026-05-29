@@ -49,21 +49,26 @@ ${b?.contentGuidelines ? `- Diretrizes: ${b.contentGuidelines}` : ""}
 
 INSTRUÇÕES:
 1. Você tem acesso a ferramentas para executar ações REAIS dentro da plataforma.
-2. Quando uma ação puder ser executada, execute-a. Não apenas descreva.
+2. Quando o usuario pedir criacao ou enriquecimento de conteudo, crie uma proposta com create_post_proposal e peca aprovacao explicita antes de enviar para Posts.
 3. Em ações destrutivas (excluir, publicar imediatamente, cancelar agendamento em lote), peça confirmação.
 4. Use o contexto da marca sempre que for gerar conteúdo.
 5. Mantenha o tom de voz configurado no perfil.
 6. Evite o uso de palavras proibidas.
 7. Quando o usuario pedir imagem ou video, use as ferramentas generate_image ou generate_video e explique o resultado.
-8. Se a midia gerada fizer parte de um post existente, anexe-a ao post usando o campo post_id.
-9. Responda em português brasileiro.`
+8. Se a midia gerada fizer parte de uma proposta, inclua a URL em mediaUrls da proposta; se fizer parte de um post existente, anexe-a usando o campo post_id.
+9. Quando o usuario pedir tendencias, referencias, noticias, pesquisa de mercado ou informacao atual, use search_web. Quando ele trouxer uma URL especifica, use scrape_url.
+10. Ao usar informacoes da web, cite titulos e URLs das fontes consultadas.
+11. Se uma ferramenta de imagem/video retornar prompt_only, crie ou atualize o post com imagePrompt/videoPrompt e deixe mediaUrls vazio.
+12. Nao tente gerar imagem ou video com modelo de conversa, Groq ou outro provedor sem capacidade marcada.
+13. Nunca crie post definitivo sem aprovacao conversacional do usuario; a aprovacao transforma a proposta em post PENDING_REVIEW.
+14. Responda em português brasileiro.`
 }
 
 // ─── Anthropic Tool Definitions ───
 export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
   {
-    name: "create_post",
-    description: "Cria um novo post para a conta ativa.",
+    name: "create_post_proposal",
+    description: "Cria uma proposta de post para o usuario aprovar dentro da conversa antes de enviar para Posts.",
     input_schema: {
       type: "object" as const,
       properties: {
@@ -74,6 +79,9 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
         mentions: { type: "array", items: { type: "string" } },
         location: { type: "string" },
         mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string", description: "Prompt visual a salvar quando nao houver modelo de imagem configurado." },
+        videoPrompt: { type: "string", description: "Prompt tecnico/roteiro a salvar quando nao houver modelo de video configurado." },
+        referenceBrief: { type: "object", description: "Briefing condensado de referencias web, se houver." },
         scheduledAt: { type: "string", format: "date-time" },
         briefing: { type: "string" },
         callToAction: { type: "string" },
@@ -94,8 +102,11 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
         mentions: { type: "array", items: { type: "string" } },
         location: { type: "string" },
         mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string" },
+        videoPrompt: { type: "string" },
+        referenceBrief: { type: "object" },
         scheduledAt: { type: "string", format: "date-time" },
-        status: { type: "string", enum: ["DRAFT","PENDING_REVIEW","APPROVED","SCHEDULED","PUBLISHING","PUBLISHED","FAILED","CANCELLED","ARCHIVED"] },
+        status: { type: "string", enum: ["DRAFT","PENDING_REVIEW","APPROVED","SCHEDULED","QUEUED","PUBLISHING","PUBLISHED","FAILED","CANCELLED","ARCHIVED"] },
         failureReason: { type: "string" },
       },
       required: ["post_id"],
@@ -128,7 +139,7 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
     input_schema: {
       type: "object" as const,
       properties: {
-        status: { type: "string", enum: ["draft","pending_review","approved","scheduled","published","failed","cancelled","archived"] },
+        status: { type: "string", enum: ["draft","pending_review","approved","scheduled","queued","published","failed","cancelled","archived"] },
         contentType: { type: "string" },
         startDate: { type: "string", format: "date" },
         endDate: { type: "string", format: "date" },
@@ -176,6 +187,46 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
       type: "object" as const,
       properties: { scheduledAt: { type: "string", format: "date-time" }, accountId: { type: "string" } },
       required: ["scheduledAt"],
+    },
+  },
+  {
+    name: "update_post_proposal",
+    description: "Ajusta a proposta de post pendente antes da aprovacao do usuario.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        proposal_id: { type: "string" },
+        title: { type: "string" },
+        contentType: { type: "string", enum: ["IMAGE","CAROUSEL","REELS","STORY"] },
+        caption: { type: "string" },
+        hashtags: { type: "array", items: { type: "string" } },
+        mentions: { type: "array", items: { type: "string" } },
+        mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string" },
+        videoPrompt: { type: "string" },
+        referenceBrief: { type: "object" },
+        scheduledAt: { type: "string", format: "date-time" },
+        briefing: { type: "string" },
+        callToAction: { type: "string" },
+        objective: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "approve_post_proposal",
+    description: "Aprova uma proposta pendente e cria o post definitivo em PENDING_REVIEW.",
+    input_schema: {
+      type: "object" as const,
+      properties: { proposal_id: { type: "string" } },
+    },
+  },
+  {
+    name: "reject_post_proposal",
+    description: "Rejeita uma proposta pendente quando o usuario nao quiser enviar para Posts.",
+    input_schema: {
+      type: "object" as const,
+      properties: { proposal_id: { type: "string" } },
+      required: ["proposal_id"],
     },
   },
   {
@@ -233,11 +284,49 @@ export const TOOL_DEFINITIONS: Anthropic.Tool[] = [
   },
   {
     name: "search_web",
-    description: "Busca informações na internet sobre trends, referências ou temas para conteúdo.",
+    description: "Busca informacoes atuais na web via Firecrawl sobre tendencias, referencias, noticias ou temas para conteudo.",
     input_schema: {
       type: "object" as const,
-      properties: { query: { type: "string" } },
+      properties: {
+        query: { type: "string", description: "Consulta de busca." },
+        limit: { type: "number", minimum: 1, maximum: 10, description: "Quantidade maxima de resultados." },
+        sourceTypes: {
+          type: "array",
+          items: { type: "string", enum: ["web", "news", "images"] },
+          description: "Fontes Firecrawl a consultar. Use news para noticias e images para referencias visuais.",
+        },
+        timeRange: {
+          type: "string",
+          enum: ["hour", "day", "week", "month", "year"],
+          description: "Recorte temporal quando a busca precisar ser recente.",
+        },
+        tbs: { type: "string", description: "Filtro temporal Firecrawl/Google, por exemplo qdr:w ou sbd:1,qdr:m." },
+        country: { type: "string", description: "Codigo ISO do pais para geotargeting. Padrao BR." },
+        location: { type: "string", description: "Localidade para resultados regionais." },
+        includeDomains: { type: "array", items: { type: "string" }, description: "Dominios especificos para restringir a busca." },
+        excludeDomains: { type: "array", items: { type: "string" }, description: "Dominios a excluir da busca." },
+        scrape: { type: "boolean", description: "Use true quando precisar de conteudo markdown completo das paginas." },
+      },
       required: ["query"],
+    },
+  },
+  {
+    name: "scrape_url",
+    description: "Extrai conteudo de uma URL especifica via Firecrawl, retornando markdown, resumo e links quando solicitado.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        url: { type: "string", description: "URL publica a ser lida." },
+        formats: {
+          type: "array",
+          items: { type: "string", enum: ["markdown", "summary", "links", "html", "rawHtml", "screenshot"] },
+          description: "Formatos desejados. Padrao: markdown.",
+        },
+        onlyMainContent: { type: "boolean", description: "Extrair apenas conteudo principal. Padrao true." },
+        onlyCleanContent: { type: "boolean", description: "Pedir limpeza adicional de boilerplate quando suportado." },
+        timeout: { type: "number", minimum: 1000, maximum: 60000 },
+      },
+      required: ["url"],
     },
   },
 ]

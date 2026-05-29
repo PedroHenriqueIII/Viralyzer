@@ -5,15 +5,40 @@ import type { CoreClient } from "./core-client.js"
 interface AgentContext {
   organizationId: string
   workspaceId: string
+  conversationId?: string
+  messageId?: string
   instagramAccountId?: string
   userId: string
   coreServiceUrl: string
   accessToken?: string
+  imageModel?: MediaGenerationModel | null
+  videoModel?: MediaGenerationModel | null
 }
 
 type ToolInput = Record<string, unknown>
 
 type ToolResult = Record<string, unknown>
+
+type MediaGenerationModel = {
+  id: string
+  provider: string
+  apiKey: string
+  model: string
+  baseUrl?: string | null
+  imageEndpoint?: string | null
+  videoEndpoint?: string | null
+}
+
+const FIRECRAWL_DEFAULT_BASE_URL = "https://api.firecrawl.dev"
+const FIRECRAWL_SEARCH_SOURCES = new Set(["web", "images", "news"])
+const FIRECRAWL_SCRAPE_FORMATS = new Set(["markdown", "summary", "links", "html", "rawHtml", "screenshot"])
+const FIRECRAWL_TIME_RANGES: Record<string, string> = {
+  hour: "qdr:h",
+  day: "qdr:d",
+  week: "qdr:w",
+  month: "qdr:m",
+  year: "qdr:y",
+}
 
 async function callCore<T = any>(
   client: CoreClient,
@@ -24,29 +49,544 @@ async function callCore<T = any>(
   return client.request<T>(method, path, body)
 }
 
-async function callExa(query: string): Promise<ToolResult> {
-  const apiKey = process.env.EXA_API_KEY
-  if (!apiKey || apiKey === "placeholder") {
-    return { results: [{ url: "https://example.com", title: "Resultado de busca (modo dev)", query }] }
-  }
-
-  const response = await fetch("https://api.exa.ai/search", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-    },
-    body: JSON.stringify({ query, numResults: 5 }),
-  })
-  if (!response.ok) {
-    throw new Error(`Exa API error ${response.status}`)
-  }
-  return response.json() as Promise<ToolResult>
+function isUsableSecret(value?: string) {
+  return Boolean(value && value !== "placeholder" && !value.startsWith("your_"))
 }
 
 function hasUsableOpenAiKey() {
-  const key = process.env.OPENAI_API_KEY
-  return Boolean(key && key !== "placeholder" && !key.startsWith("your_"))
+  return isUsableSecret(process.env.OPENAI_API_KEY)
+}
+
+function openAiMediaEndpoint(model: MediaGenerationModel, kind: "image" | "video") {
+  const configured = kind === "image" ? model.imageEndpoint : model.videoEndpoint
+  if (configured) return configured
+  const baseUrl = (model.baseUrl || (model.provider === "OPENAI" ? "https://api.openai.com/v1" : "")).replace(/\/+$/, "")
+  return kind === "image" ? `${baseUrl}/images/generations` : `${baseUrl}/videos`
+}
+
+async function recordModelUsage(input: {
+  ctx: AgentContext
+  integration?: MediaGenerationModel | null
+  provider: string
+  model: string
+  operation: string
+  inputJson?: unknown
+  outputJson?: unknown
+  status: string
+  errorMessage?: string
+}) {
+  try {
+    await prisma.aiModelUsageLog.create({
+      data: {
+        workspaceId: input.ctx.workspaceId,
+        userId: input.ctx.userId,
+        integrationId: input.integration?.id,
+        provider: input.provider,
+        model: input.model,
+        operation: input.operation,
+        inputJson: input.inputJson as any,
+        outputJson: input.outputJson as any,
+        status: input.status,
+        errorMessage: input.errorMessage,
+      },
+    })
+  } catch {
+    // Usage logs must not break agent actions.
+  }
+}
+
+const APPROVAL_PATTERNS = [
+  "sim",
+  "aprovado",
+  "pode criar",
+  "envia para posts",
+  "salva esse post",
+  "ok pode seguir",
+  "ok, pode seguir",
+  "pode seguir",
+  "crie o post",
+  "salvar em posts",
+]
+
+function normalizeApprovalText(value: string) {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[.!?]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+export function isApprovalIntent(value: string) {
+  const normalized = normalizeApprovalText(value)
+  if (!normalized) return false
+  return APPROVAL_PATTERNS.some((pattern) => normalized === pattern || normalized.includes(pattern))
+}
+
+function proposalStringArray(value: unknown) {
+  return (Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [])
+    .map((item) => String(item).trim())
+    .filter(Boolean)
+}
+
+function normalizeProposalContentType(value: unknown) {
+  const type = typeof value === "string" ? value.toUpperCase() : "IMAGE"
+  return ["IMAGE", "CAROUSEL", "REELS", "STORY"].includes(type) ? type : "IMAGE"
+}
+
+function proposalPreview(proposal: any) {
+  return {
+    id: proposal.id,
+    status: proposal.status,
+    title: proposal.title,
+    contentType: proposal.contentType,
+    caption: proposal.caption,
+    hashtags: proposal.hashtags,
+    mediaUrls: proposal.mediaUrls,
+    imagePrompt: proposal.imagePrompt,
+    videoPrompt: proposal.videoPrompt,
+    scheduledAt: proposal.scheduledAt,
+    instagramAccountId: proposal.instagramAccountId,
+  }
+}
+
+async function recordAudit(input: {
+  organizationId: string
+  workspaceId?: string | null
+  userId?: string | null
+  event: string
+  entityType?: string
+  entityId?: string
+  status?: string
+  metadata?: unknown
+}) {
+  try {
+    await prisma.auditLog.create({
+      data: {
+        organizationId: input.organizationId,
+        workspaceId: input.workspaceId ?? undefined,
+        userId: input.userId ?? undefined,
+        event: input.event,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        status: input.status,
+        metadata: input.metadata as any,
+      },
+    })
+  } catch {
+    // Audit logs must not break agent actions.
+  }
+}
+
+function normalizeProposalInput(input: ToolInput, ctx: AgentContext) {
+  const mediaUrls = proposalStringArray(input.mediaUrls ?? input.media_urls)
+  const contentType = normalizeProposalContentType(input.contentType ?? input.content_type)
+  const scheduledRaw = input.scheduledAt ?? input.scheduled_at
+  const scheduledAt = scheduledRaw ? new Date(String(scheduledRaw)) : null
+  return {
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    conversationId: ctx.conversationId,
+    messageId: ctx.messageId,
+    userId: ctx.userId,
+    instagramAccountId: String(input.instagramAccountId ?? input.instagram_account_id ?? ctx.instagramAccountId ?? "") || null,
+    title: typeof input.title === "string" ? input.title : null,
+    contentType,
+    caption: typeof input.caption === "string" ? input.caption : null,
+    hashtags: proposalStringArray(input.hashtags),
+    mentions: proposalStringArray(input.mentions),
+    mediaUrls,
+    imagePrompt: typeof input.imagePrompt === "string" ? input.imagePrompt : typeof input.image_prompt === "string" ? input.image_prompt : null,
+    videoPrompt: typeof input.videoPrompt === "string" ? input.videoPrompt : typeof input.video_prompt === "string" ? input.video_prompt : null,
+    referenceBrief: input.referenceBrief ?? input.reference_brief ?? undefined,
+    briefing: typeof input.briefing === "string" ? input.briefing : null,
+    callToAction: typeof input.callToAction === "string" ? input.callToAction : typeof input.call_to_action === "string" ? input.call_to_action : null,
+    objective: typeof input.objective === "string" ? input.objective : null,
+    scheduledAt: scheduledAt && !Number.isNaN(scheduledAt.getTime()) ? scheduledAt : null,
+  }
+}
+
+export async function createPostProposal(input: ToolInput, ctx: AgentContext): Promise<ToolResult> {
+  if (!ctx.conversationId) return { error: "Conversa obrigatoria para criar proposta." }
+  const payload = normalizeProposalInput(input, ctx)
+  await prisma.agentPostProposal.updateMany({
+    where: { conversationId: ctx.conversationId, workspaceId: ctx.workspaceId, status: "PENDING" },
+    data: { status: "SUPERSEDED" },
+  })
+  const proposal = await prisma.agentPostProposal.create({
+    data: {
+      ...payload,
+      conversationId: ctx.conversationId,
+      messageId: ctx.messageId,
+      payload: payload as any,
+    } as any,
+  })
+  await recordAudit({
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    userId: ctx.userId,
+    event: "agent_generated_post_proposal",
+    entityType: "agent_post_proposal",
+    entityId: proposal.id,
+    status: proposal.status,
+    metadata: proposalPreview(proposal),
+  })
+  return {
+    proposal: proposalPreview(proposal),
+    requiresApproval: true,
+    message: "Proposta criada. Mostre a previa e peca aprovacao explicita antes de enviar para Posts.",
+  }
+}
+
+export async function updatePostProposal(input: ToolInput, ctx: AgentContext): Promise<ToolResult> {
+  const proposalId = String(input.proposal_id ?? input.proposalId ?? "")
+  const where = proposalId
+    ? { id: proposalId, organizationId: ctx.organizationId, workspaceId: ctx.workspaceId }
+    : { conversationId: ctx.conversationId ?? "", organizationId: ctx.organizationId, workspaceId: ctx.workspaceId, status: "PENDING" as const }
+  const proposal = await prisma.agentPostProposal.findFirst({ where: where as any, orderBy: { createdAt: "desc" } })
+  if (!proposal) return { error: "Proposta pendente nao encontrada." }
+  if (proposal.status !== "PENDING") return { error: "Somente propostas pendentes podem ser ajustadas." }
+  const patch = normalizeProposalInput({ ...((proposal.payload as any) ?? {}), ...input }, { ...ctx, instagramAccountId: proposal.instagramAccountId ?? ctx.instagramAccountId })
+  const updated = await prisma.agentPostProposal.update({
+    where: { id: proposal.id },
+    data: {
+      title: patch.title,
+      contentType: patch.contentType as any,
+      caption: patch.caption,
+      hashtags: patch.hashtags,
+      mentions: patch.mentions,
+      mediaUrls: patch.mediaUrls,
+      imagePrompt: patch.imagePrompt,
+      videoPrompt: patch.videoPrompt,
+      referenceBrief: patch.referenceBrief as any,
+      briefing: patch.briefing,
+      callToAction: patch.callToAction,
+      objective: patch.objective,
+      scheduledAt: patch.scheduledAt,
+      payload: patch as any,
+    },
+  })
+  await recordAudit({
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    userId: ctx.userId,
+    event: "agent_updated_post_proposal",
+    entityType: "agent_post_proposal",
+    entityId: updated.id,
+    status: updated.status,
+    metadata: proposalPreview(updated),
+  })
+  return { proposal: proposalPreview(updated), requiresApproval: true }
+}
+
+export async function approvePostProposal(proposalId: string | undefined, ctx: AgentContext): Promise<ToolResult> {
+  const proposal = proposalId
+    ? await prisma.agentPostProposal.findFirst({ where: { id: proposalId, organizationId: ctx.organizationId, workspaceId: ctx.workspaceId } })
+    : await prisma.agentPostProposal.findFirst({
+        where: { conversationId: ctx.conversationId ?? "", organizationId: ctx.organizationId, workspaceId: ctx.workspaceId, status: "PENDING" },
+        orderBy: { createdAt: "desc" },
+      })
+  if (!proposal) return { error: "Proposta pendente nao encontrada." }
+  if (proposal.status !== "PENDING") return { error: `Proposta nao esta pendente (${proposal.status}).` }
+  if (!proposal.instagramAccountId) return { error: "Proposta sem conta Instagram selecionada." }
+  const account = await prisma.instagramAccount.findFirst({
+    where: { id: proposal.instagramAccountId, organizationId: ctx.organizationId, workspaceId: ctx.workspaceId },
+  })
+  if (!account) return { error: "Conta Instagram da proposta nao encontrada no workspace." }
+
+  const post = await prisma.post.create({
+    data: {
+      organizationId: ctx.organizationId,
+      instagramAccountId: proposal.instagramAccountId,
+      createdById: ctx.userId,
+      title: proposal.title,
+      contentType: proposal.contentType,
+      caption: proposal.caption,
+      hashtags: proposal.hashtags,
+      mentions: proposal.mentions,
+      mediaUrls: proposal.mediaUrls,
+      imagePrompt: proposal.imagePrompt,
+      videoPrompt: proposal.videoPrompt,
+      referenceBrief: proposal.referenceBrief as any,
+      briefing: proposal.briefing,
+      callToAction: proposal.callToAction,
+      objective: proposal.objective,
+      scheduledAt: proposal.scheduledAt,
+      status: "PENDING_REVIEW",
+    } as any,
+    include: { instagramAccount: { select: { id: true, username: true, displayName: true, workspaceId: true } } },
+  })
+  await prisma.postVersion.create({
+    data: {
+      postId: post.id,
+      caption: post.caption,
+      hashtags: post.hashtags,
+      mentions: post.mentions,
+      mediaUrls: post.mediaUrls,
+      changedById: ctx.userId,
+      changeReason: "Criado a partir de proposta aprovada no agente",
+    },
+  })
+  await prisma.agentPostProposal.update({
+    where: { id: proposal.id },
+    data: { status: "APPROVED", approvedAt: new Date(), createdPostId: post.id },
+  })
+  await recordAudit({
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    userId: ctx.userId,
+    event: "user_approved_agent_proposal",
+    entityType: "agent_post_proposal",
+    entityId: proposal.id,
+    status: "APPROVED",
+    metadata: { postId: post.id },
+  })
+  await recordAudit({
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    userId: ctx.userId,
+    event: "post_created_pending_approval",
+    entityType: "post",
+    entityId: post.id,
+    status: post.status,
+    metadata: { proposalId: proposal.id },
+  })
+  return {
+    post,
+    proposal: { id: proposal.id, status: "APPROVED" },
+    message: "Proposta aprovada. O post foi enviado para Posts com status PENDING_REVIEW.",
+  }
+}
+
+export async function rejectPostProposal(proposalId: string, ctx: AgentContext): Promise<ToolResult> {
+  const proposal = await prisma.agentPostProposal.findFirst({
+    where: { id: proposalId, organizationId: ctx.organizationId, workspaceId: ctx.workspaceId, status: "PENDING" },
+  })
+  if (!proposal) return { error: "Proposta pendente nao encontrada." }
+  const updated = await prisma.agentPostProposal.update({
+    where: { id: proposal.id },
+    data: { status: "REJECTED", rejectedAt: new Date() },
+  })
+  await recordAudit({
+    organizationId: ctx.organizationId,
+    workspaceId: ctx.workspaceId,
+    userId: ctx.userId,
+    event: "agent_post_proposal_rejected",
+    entityType: "agent_post_proposal",
+    entityId: updated.id,
+    status: updated.status,
+  })
+  return { proposal: { id: updated.id, status: updated.status }, message: "Proposta rejeitada." }
+}
+
+function hasUsableFirecrawlKey() {
+  return isUsableSecret(process.env.FIRECRAWL_API_KEY)
+}
+
+function firecrawlBaseUrl() {
+  return (process.env.FIRECRAWL_BASE_URL || FIRECRAWL_DEFAULT_BASE_URL).replace(/\/+$/, "")
+}
+
+function clampNumber(value: unknown, fallback: number, min: number, max: number) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(Math.max(Math.trunc(parsed), min), max)
+}
+
+function toStringArray(value: unknown, allowed?: Set<string>) {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : []
+  const cleaned = raw
+    .map((item) => String(item).trim())
+    .filter(Boolean)
+    .filter((item) => !allowed || allowed.has(item))
+  return Array.from(new Set(cleaned))
+}
+
+function truncateText(value: unknown, maxLength: number) {
+  const text = typeof value === "string" ? value : ""
+  return text.length > maxLength ? `${text.slice(0, maxLength)}...` : text
+}
+
+function firecrawlTbs(input: ToolInput) {
+  const explicit = typeof input.tbs === "string" ? input.tbs.trim() : ""
+  if (explicit) return explicit
+  const range = typeof input.timeRange === "string" ? input.timeRange.trim() : ""
+  return FIRECRAWL_TIME_RANGES[range] ?? undefined
+}
+
+async function postFirecrawl(path: string, body: ToolInput): Promise<{ payload?: any; error?: string }> {
+  try {
+    const response = await fetch(`${firecrawlBaseUrl()}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.FIRECRAWL_API_KEY}`,
+      },
+      body: JSON.stringify(body),
+    })
+
+    if (!response.ok) {
+      const details = truncateText(await response.text().catch(() => ""), 600)
+      return { error: `Firecrawl API error (${response.status}) ${details}`.trim() }
+    }
+
+    const payload = (await response.json()) as any
+    if (payload?.success === false) {
+      return { error: payload.error || payload.message || "Firecrawl retornou success=false." }
+    }
+    return { payload }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Falha inesperada ao chamar Firecrawl." }
+  }
+}
+
+function mapFirecrawlSearchPayload(payload: any, query: string) {
+  const data = payload?.data ?? {}
+  const web = Array.isArray(data.web) ? data.web : []
+  const news = Array.isArray(data.news) ? data.news : []
+  const images = Array.isArray(data.images) ? data.images : []
+
+  return {
+    provider: "firecrawl",
+    mode: "real",
+    query,
+    id: payload?.id,
+    warning: payload?.warning,
+    creditsUsed: payload?.creditsUsed,
+    results: web.map((item: any) => ({
+      source: "web",
+      title: item.title ?? item.metadata?.title ?? item.url,
+      url: item.url ?? item.metadata?.sourceURL,
+      description: item.description ?? item.metadata?.description,
+      category: item.category,
+      content: truncateText(item.markdown ?? item.summary, 4000),
+      metadata: item.metadata,
+    })),
+    news: news.map((item: any) => ({
+      source: "news",
+      title: item.title ?? item.url,
+      url: item.url,
+      description: item.snippet ?? item.description,
+      date: item.date,
+      content: truncateText(item.markdown ?? item.summary, 2500),
+      imageUrl: item.imageUrl,
+    })),
+    images: images.map((item: any) => ({
+      source: "images",
+      title: item.title ?? item.url,
+      url: item.url,
+      imageUrl: item.imageUrl,
+      width: item.imageWidth,
+      height: item.imageHeight,
+      position: item.position,
+    })),
+  }
+}
+
+async function callFirecrawlSearch(input: ToolInput): Promise<ToolResult> {
+  const query = String(input.query || "").trim()
+  if (!query) return { error: "Consulta vazia." }
+
+  const limit = clampNumber(input.limit, 5, 1, 10)
+  const sourceTypes = toStringArray(input.sourceTypes ?? input.sources, FIRECRAWL_SEARCH_SOURCES)
+  const sources = sourceTypes.length ? sourceTypes : ["web"]
+  const includeDomains = toStringArray(input.includeDomains)
+  const excludeDomains = toStringArray(input.excludeDomains)
+
+  if (includeDomains.length && excludeDomains.length) {
+    return { error: "Use includeDomains ou excludeDomains, nao ambos na mesma busca." }
+  }
+
+  if (!hasUsableFirecrawlKey()) {
+    return {
+      provider: "firecrawl",
+      mode: "dev",
+      query,
+      results: [
+        {
+          source: "web",
+          title: "Busca web Firecrawl (modo dev)",
+          url: "https://docs.firecrawl.dev/api-reference/endpoint/search",
+          description: "Configure FIRECRAWL_API_KEY para executar buscas reais na web.",
+          content: `Consulta solicitada: ${query}`,
+        },
+      ],
+    }
+  }
+
+  const body: ToolInput = {
+    query,
+    limit,
+    sources,
+    country: typeof input.country === "string" ? input.country : "BR",
+    timeout: clampNumber(input.timeout, 30000, 1000, 60000),
+    ignoreInvalidURLs: true,
+  }
+  const tbs = firecrawlTbs(input)
+  if (tbs) body.tbs = tbs
+  if (typeof input.location === "string" && input.location.trim()) body.location = input.location.trim()
+  if (includeDomains.length) body.includeDomains = includeDomains
+  if (excludeDomains.length) body.excludeDomains = excludeDomains
+  if (input.scrape === true) {
+    body.scrapeOptions = {
+      formats: [{ type: "markdown" }],
+      onlyMainContent: true,
+      timeout: clampNumber(input.timeout, 30000, 1000, 60000),
+    }
+  }
+
+  const { payload, error } = await postFirecrawl("/v2/search", body)
+  if (error) return { provider: "firecrawl", mode: "error", query, error }
+  return mapFirecrawlSearchPayload(payload, query)
+}
+
+async function callFirecrawlScrape(input: ToolInput): Promise<ToolResult> {
+  const url = String(input.url || "").trim()
+  if (!/^https?:\/\//i.test(url)) return { error: "Informe uma URL valida iniciando com http:// ou https://." }
+
+  const formats = toStringArray(input.formats, FIRECRAWL_SCRAPE_FORMATS)
+  const requestedFormats = formats.length ? formats : ["markdown"]
+
+  if (!hasUsableFirecrawlKey()) {
+    return {
+      provider: "firecrawl",
+      mode: "dev",
+      url,
+      title: "Scrape Firecrawl (modo dev)",
+      markdown: `Configure FIRECRAWL_API_KEY para extrair conteudo real de ${url}.`,
+      links: [],
+    }
+  }
+
+  const body: ToolInput = {
+    url,
+    formats: requestedFormats,
+    onlyMainContent: input.onlyMainContent !== false,
+    onlyCleanContent: input.onlyCleanContent === true,
+    removeBase64Images: true,
+    blockAds: true,
+    timeout: clampNumber(input.timeout, 30000, 1000, 60000),
+  }
+
+  const { payload, error } = await postFirecrawl("/v2/scrape", body)
+  if (error) return { provider: "firecrawl", mode: "error", url, error }
+
+  const data = payload?.data ?? {}
+  const metadata = data.metadata ?? {}
+  return {
+    provider: "firecrawl",
+    mode: "real",
+    url,
+    title: metadata.title ?? metadata.ogTitle,
+    description: metadata.description ?? metadata.ogDescription,
+    markdown: truncateText(data.markdown, 8000),
+    summary: truncateText(data.summary, 3000),
+    links: Array.isArray(data.links) ? data.links.slice(0, 40) : [],
+    screenshot: data.screenshot,
+    warning: data.warning ?? payload?.warning,
+    metadata,
+  }
 }
 
 function mediaSizeFromAspectRatio(aspectRatio?: string, fallback?: string) {
@@ -143,7 +683,32 @@ async function generateImage(input: ToolInput, ctx: AgentContext): Promise<ToolR
   const [width, height] = size.split("x").map((part) => Number(part))
   const fileName = input.fileName ? String(input.fileName) : `viralyzer-image-${Date.now()}.png`
 
-  if (!hasUsableOpenAiKey()) {
+  if (!ctx.imageModel) {
+    if (postId) {
+      await prisma.post.updateMany({
+        where: { id: postId, organizationId: ctx.organizationId, instagramAccount: { workspaceId: ctx.workspaceId } },
+        data: { imagePrompt: prompt },
+      })
+    }
+    await recordModelUsage({
+      ctx,
+      provider: "none",
+      model: "unconfigured",
+      operation: "image_prompt_only",
+      inputJson: { prompt, postId, size },
+      outputJson: { imagePrompt: prompt },
+      status: "success",
+    })
+    return {
+      mode: "prompt_only",
+      provider: "unconfigured",
+      prompt,
+      imagePrompt: prompt,
+      message: "Nenhum modelo de imagem configurado para este workspace. Salvei apenas o image_prompt.",
+    }
+  }
+
+  if (!ctx.imageModel.apiKey && !hasUsableOpenAiKey()) {
     const url = createDevImageDataUrl(prompt)
     const persisted = await persistGeneratedMedia({
       ctx,
@@ -159,14 +724,15 @@ async function generateImage(input: ToolInput, ctx: AgentContext): Promise<ToolR
     return { mode: "dev", provider: "local-placeholder", prompt, size, ...persisted }
   }
 
-  const response = await fetch("https://api.openai.com/v1/images/generations", {
+  const imageModel = ctx.imageModel
+  const response = await fetch(openAiMediaEndpoint(imageModel, "image"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      Authorization: `Bearer ${imageModel.apiKey || process.env.OPENAI_API_KEY}`,
     },
     body: JSON.stringify({
-      model: process.env.OPENAI_IMAGE_MODEL || "gpt-image-1",
+      model: imageModel.model || process.env.OPENAI_IMAGE_MODEL || "gpt-image-1",
       prompt,
       size,
       quality: input.quality ? String(input.quality) : "medium",
@@ -175,6 +741,16 @@ async function generateImage(input: ToolInput, ctx: AgentContext): Promise<ToolR
   })
   if (!response.ok) {
     const details = await response.text().catch(() => "")
+    await recordModelUsage({
+      ctx,
+      integration: imageModel,
+      provider: imageModel.provider,
+      model: imageModel.model,
+      operation: "image_generation",
+      inputJson: { prompt, postId, size },
+      status: "failed",
+      errorMessage: `Falha ao gerar imagem (${response.status}) ${details}`.trim(),
+    })
     return { error: `Falha ao gerar imagem (${response.status}) ${details}`.trim() }
   }
 
@@ -194,7 +770,17 @@ async function generateImage(input: ToolInput, ctx: AgentContext): Promise<ToolR
     height,
     status: "READY",
   })
-  return { mode: "real", provider: "openai", prompt, size, ...persisted }
+  await recordModelUsage({
+    ctx,
+    integration: imageModel,
+    provider: imageModel.provider,
+    model: imageModel.model,
+    operation: "image_generation",
+    inputJson: { prompt, postId, size },
+    outputJson: { mediaId: persisted.media.id, url },
+    status: "success",
+  })
+  return { mode: "real", provider: imageModel.provider, prompt, size, ...persisted }
 }
 
 async function generateVideo(input: ToolInput, ctx: AgentContext): Promise<ToolResult> {
@@ -207,7 +793,33 @@ async function generateVideo(input: ToolInput, ctx: AgentContext): Promise<ToolR
   const durationSeconds = Math.min(Math.max(Number(input.durationSeconds ?? 4), 2), 12)
   const fileName = input.fileName ? String(input.fileName) : `viralyzer-video-${Date.now()}.mp4`
 
-  if (!hasUsableOpenAiKey()) {
+  if (!ctx.videoModel) {
+    if (postId) {
+      await prisma.post.updateMany({
+        where: { id: postId, organizationId: ctx.organizationId, instagramAccount: { workspaceId: ctx.workspaceId } },
+        data: { videoPrompt: prompt },
+      })
+    }
+    await recordModelUsage({
+      ctx,
+      provider: "none",
+      model: "unconfigured",
+      operation: "video_prompt_only",
+      inputJson: { prompt, postId, size, durationSeconds },
+      outputJson: { videoPrompt: prompt },
+      status: "success",
+    })
+    return {
+      mode: "prompt_only",
+      provider: "unconfigured",
+      prompt,
+      videoPrompt: prompt,
+      durationSeconds,
+      message: "Nenhum modelo de video configurado para este workspace. Salvei apenas o roteiro/video_prompt.",
+    }
+  }
+
+  if (!ctx.videoModel.apiKey && !hasUsableOpenAiKey()) {
     const mediaId = randomUUID()
     const url = `https://example.com/viralyzer/dev-video-${mediaId}.mp4`
     const persisted = await persistGeneratedMedia({
@@ -225,14 +837,15 @@ async function generateVideo(input: ToolInput, ctx: AgentContext): Promise<ToolR
     return { mode: "dev", provider: "local-placeholder", prompt, size, durationSeconds, ...persisted }
   }
 
-  const response = await fetch("https://api.openai.com/v1/videos", {
+  const videoModel = ctx.videoModel
+  const response = await fetch(openAiMediaEndpoint(videoModel, "video"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      Authorization: `Bearer ${videoModel.apiKey || process.env.OPENAI_API_KEY}`,
     },
     body: JSON.stringify({
-      model: process.env.OPENAI_VIDEO_MODEL || "sora-2",
+      model: videoModel.model || process.env.OPENAI_VIDEO_MODEL || "sora-2",
       prompt,
       size,
       seconds: String(durationSeconds),
@@ -240,6 +853,16 @@ async function generateVideo(input: ToolInput, ctx: AgentContext): Promise<ToolR
   })
   if (!response.ok) {
     const details = await response.text().catch(() => "")
+    await recordModelUsage({
+      ctx,
+      integration: videoModel,
+      provider: videoModel.provider,
+      model: videoModel.model,
+      operation: "video_generation",
+      inputJson: { prompt, postId, size, durationSeconds },
+      status: "failed",
+      errorMessage: `Falha ao iniciar geracao de video (${response.status}) ${details}`.trim(),
+    })
     return { error: `Falha ao iniciar geracao de video (${response.status}) ${details}`.trim() }
   }
 
@@ -260,7 +883,17 @@ async function generateVideo(input: ToolInput, ctx: AgentContext): Promise<ToolR
     durationSeconds,
     status: video.status === "failed" ? "FAILED" : video.status === "completed" ? "READY" : "PROCESSING",
   })
-  return { mode: "real", provider: "openai", providerVideoId, status: video.status, progress: video.progress, prompt, size, durationSeconds, ...persisted }
+  await recordModelUsage({
+    ctx,
+    integration: videoModel,
+    provider: videoModel.provider,
+    model: videoModel.model,
+    operation: "video_generation",
+    inputJson: { prompt, postId, size, durationSeconds },
+    outputJson: { mediaId: persisted.media.id, providerVideoId, status: video.status },
+    status: "success",
+  })
+  return { mode: "real", provider: videoModel.provider, providerVideoId, status: video.status, progress: video.progress, prompt, size, durationSeconds, ...persisted }
 }
 
 async function checkGeneratedVideo(input: ToolInput, ctx: AgentContext): Promise<ToolResult> {
@@ -298,8 +931,8 @@ async function checkGeneratedVideo(input: ToolInput, ctx: AgentContext): Promise
 
 export const TOOL_DEFINITIONS = [
   {
-    name: "create_post",
-    description: "Cria um novo post para a conta ativa. Salva como rascunho.",
+    name: "create_post_proposal",
+    description: "Cria uma proposta de post para aprovacao conversacional antes de enviar para a pagina Posts.",
     input_schema: {
       type: "object",
       properties: {
@@ -310,6 +943,9 @@ export const TOOL_DEFINITIONS = [
         mentions: { type: "array", items: { type: "string" } },
         location: { type: "string" },
         mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string" },
+        videoPrompt: { type: "string" },
+        referenceBrief: { type: "object" },
         scheduledAt: { type: "string", format: "date-time" },
         briefing: { type: "string" },
         callToAction: { type: "string" },
@@ -330,8 +966,11 @@ export const TOOL_DEFINITIONS = [
         mentions: { type: "array", items: { type: "string" } },
         location: { type: "string" },
         mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string" },
+        videoPrompt: { type: "string" },
+        referenceBrief: { type: "object" },
         scheduledAt: { type: "string", format: "date-time" },
-        status: { type: "string", enum: ["DRAFT","PENDING_REVIEW","APPROVED","SCHEDULED","PUBLISHING","PUBLISHED","FAILED","CANCELLED","ARCHIVED"] },
+        status: { type: "string", enum: ["DRAFT","PENDING_REVIEW","APPROVED","SCHEDULED","QUEUED","PUBLISHING","PUBLISHED","FAILED","CANCELLED","ARCHIVED"] },
         failureReason: { type: "string" },
       },
       required: ["post_id"],
@@ -364,7 +1003,7 @@ export const TOOL_DEFINITIONS = [
     input_schema: {
       type: "object",
       properties: {
-        status: { type: "string", enum: ["draft","pending_review","approved","scheduled","published","failed","cancelled","archived"] },
+        status: { type: "string", enum: ["draft","pending_review","approved","scheduled","queued","published","failed","cancelled","archived"] },
         contentType: { type: "string" },
         startDate: { type: "string", format: "date" },
         endDate: { type: "string", format: "date" },
@@ -422,11 +1061,77 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: "search_web",
-    description: "Busca informações na internet sobre trends, referências ou temas para conteúdo.",
+    description: "Busca informacoes atuais na web via Firecrawl sobre tendencias, referencias, noticias ou temas para conteudo.",
     input_schema: {
       type: "object",
-      properties: { query: { type: "string" } },
+      properties: {
+        query: { type: "string" },
+        limit: { type: "number", minimum: 1, maximum: 10 },
+        sourceTypes: { type: "array", items: { type: "string", enum: ["web", "news", "images"] } },
+        timeRange: { type: "string", enum: ["hour", "day", "week", "month", "year"] },
+        tbs: { type: "string" },
+        country: { type: "string" },
+        location: { type: "string" },
+        includeDomains: { type: "array", items: { type: "string" } },
+        excludeDomains: { type: "array", items: { type: "string" } },
+        scrape: { type: "boolean" },
+      },
       required: ["query"],
+    },
+  },
+  {
+    name: "scrape_url",
+    description: "Extrai conteudo de uma URL especifica via Firecrawl, retornando markdown, resumo e links quando solicitado.",
+    input_schema: {
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        formats: { type: "array", items: { type: "string", enum: ["markdown", "summary", "links", "html", "rawHtml", "screenshot"] } },
+        onlyMainContent: { type: "boolean" },
+        onlyCleanContent: { type: "boolean" },
+        timeout: { type: "number", minimum: 1000, maximum: 60000 },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "update_post_proposal",
+    description: "Ajusta a proposta de post pendente antes da aprovacao do usuario.",
+    input_schema: {
+      type: "object",
+      properties: {
+        proposal_id: { type: "string" },
+        title: { type: "string" },
+        contentType: { type: "string", enum: ["IMAGE", "CAROUSEL", "REELS", "STORY"] },
+        caption: { type: "string" },
+        hashtags: { type: "array", items: { type: "string" } },
+        mentions: { type: "array", items: { type: "string" } },
+        mediaUrls: { type: "array", items: { type: "string" } },
+        imagePrompt: { type: "string" },
+        videoPrompt: { type: "string" },
+        referenceBrief: { type: "object" },
+        scheduledAt: { type: "string", format: "date-time" },
+        briefing: { type: "string" },
+        callToAction: { type: "string" },
+        objective: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "approve_post_proposal",
+    description: "Aprova uma proposta pendente e cria o post definitivo em PENDING_REVIEW.",
+    input_schema: {
+      type: "object",
+      properties: { proposal_id: { type: "string" } },
+    },
+  },
+  {
+    name: "reject_post_proposal",
+    description: "Rejeita uma proposta pendente quando o usuario nao quiser enviar para Posts.",
+    input_schema: {
+      type: "object",
+      properties: { proposal_id: { type: "string" } },
+      required: ["proposal_id"],
     },
   },
   {
@@ -498,20 +1203,25 @@ export async function executeTool(
   if (ctx.accessToken) {
     ;(client as any).opts.token = ctx.accessToken
   }
-  const orgId = ctx.organizationId
-  const wsId = ctx.workspaceId
   const igId = ctx.instagramAccountId
-  const userId = ctx.userId
 
   switch (toolName) {
     // ─── Posts ───────────────────────────────────────
-    case "create_post": {
-      const payload: Record<string, unknown> = {
-        ...input,
-        instagramAccountId: igId,
-        createdById: userId,
-      }
-      return callCore(client, "post", `/api/v1/posts`, payload)
+    case "create_post":
+    case "create_post_proposal": {
+      return createPostProposal({ ...input, instagramAccountId: input.instagramAccountId ?? igId }, ctx)
+    }
+
+    case "update_post_proposal": {
+      return updatePostProposal(input, ctx)
+    }
+
+    case "approve_post_proposal": {
+      return approvePostProposal(String(input.proposal_id ?? input.proposalId ?? "") || undefined, ctx)
+    }
+
+    case "reject_post_proposal": {
+      return rejectPostProposal(String(input.proposal_id ?? input.proposalId ?? ""), ctx)
     }
 
     case "update_post": {
@@ -600,7 +1310,11 @@ export async function executeTool(
 
     // ─── Web Search ──────────────────────────────────
     case "search_web": {
-      return await callExa(String(input.query || ""))
+      return await callFirecrawlSearch(input)
+    }
+
+    case "scrape_url": {
+      return await callFirecrawlScrape(input)
     }
 
     default:

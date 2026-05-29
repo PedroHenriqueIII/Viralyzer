@@ -33,6 +33,8 @@ const envSchema = z.object({
   OPENAI_VIDEO_MODEL: z.string().default("sora-2"),
   CORE_SERVICE_URL: z.string().url().default("http://127.0.0.1:3002"),
   EXA_API_KEY: z.string().optional(),
+  FIRECRAWL_API_KEY: z.string().optional(),
+  FIRECRAWL_BASE_URL: z.string().url().default("https://api.firecrawl.dev"),
 })
 
 export const env = envSchema.parse(process.env)

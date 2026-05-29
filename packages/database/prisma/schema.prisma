@@ -28,6 +28,8 @@ model Organization {
   invitations      Invitation[]
   mediaFiles       MediaFile[]
   llmIntegrations  LlmIntegration[]
+  agentPostProposals AgentPostProposal[]
+  auditLogs        AuditLog[]
 
   @@index([ownerId])
 }
@@ -54,6 +56,9 @@ model User {
   postVersions PostVersion[]
   conversations AgentConversation[]
   invitationsSent Invitation[]     @relation("InvitationInvitedBy")
+  aiModelUsageLogs AiModelUsageLog[]
+  agentPostProposals AgentPostProposal[]
+  auditLogs AuditLog[]
 }
 
 model OrganizationMember {
@@ -95,6 +100,10 @@ model Workspace {
   conversations    AgentConversation[]
   mediaFiles        MediaFile[]
   llmIntegrations   LlmIntegration[]
+  aiModelSettings   WorkspaceAiModelSettings?
+  aiModelUsageLogs  AiModelUsageLog[]
+  agentPostProposals AgentPostProposal[]
+  auditLogs          AuditLog[]
 
   @@index([organizationId])
 }
@@ -118,6 +127,7 @@ model InstagramAccount {
   posts         Post[]
   publishLogs   PublishLog[]
   mediaFiles     MediaFile[]
+  agentPostProposals AgentPostProposal[]
 
   @@index([organizationId])
 }
@@ -167,10 +177,16 @@ model Post {
   mentions            String[]
   location            String?
   mediaUrls           String[]
+  imagePrompt         String?
+  videoPrompt         String?
+  referenceBrief      Json?
   status              PostStatus  @default(DRAFT)
   scheduledAt         DateTime?
   publishedAt         DateTime?
   externalPostId      String?
+  publishPayloadJson  Json?
+  lastPublishJobId    String?
+  queuedAt            DateTime?
   briefing            String?
   callToAction        String?
   objective           String?
@@ -209,6 +225,7 @@ enum PostStatus {
   PENDING_REVIEW
   APPROVED
   SCHEDULED
+  QUEUED
   PUBLISHING
   PUBLISHED
   FAILED
@@ -330,6 +347,7 @@ model AgentConversation {
   workspace Workspace    @relation(fields: [workspaceId], references: [id])
   user      User         @relation(fields: [userId], references: [id])
   messages  AgentMessage[]
+  proposals AgentPostProposal[]
 
   @@index([workspaceId, userId])
 }
@@ -342,6 +360,7 @@ model AgentMessage {
   createdAt      DateTime    @default(now())
 
   conversation   AgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  proposals      AgentPostProposal[]
 
   @@index([conversationId])
 }
@@ -351,21 +370,92 @@ enum MessageRole {
   ASSISTANT
 }
 
+model AgentPostProposal {
+  id                 String                  @id @default(cuid())
+  organizationId     String
+  workspaceId        String
+  conversationId     String
+  messageId          String?
+  userId             String
+  instagramAccountId String?
+  createdPostId      String?
+  status             AgentPostProposalStatus @default(PENDING)
+  title              String?
+  contentType        ContentType             @default(IMAGE)
+  caption            String?
+  hashtags           String[]
+  mentions           String[]
+  mediaUrls          String[]
+  imagePrompt        String?
+  videoPrompt        String?
+  referenceBrief     Json?
+  briefing           String?
+  callToAction       String?
+  objective          String?
+  scheduledAt        DateTime?
+  payload            Json
+  approvedAt         DateTime?
+  rejectedAt         DateTime?
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  workspace        Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversation     AgentConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message          AgentMessage?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, status])
+  @@index([workspaceId, status])
+  @@index([createdPostId])
+}
+
+enum AgentPostProposalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
 model LlmIntegration {
-  id              String      @id @default(cuid())
-  organizationId  String
-  workspaceId     String
-  provider        LlmProvider
-  name            String
-  apiKeyEncrypted String
-  baseUrl         String?
-  model           String
-  isActive        Boolean     @default(true)
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  id                         String       @id @default(cuid())
+  organizationId             String
+  workspaceId                String
+  provider                   LlmProvider
+  apiFormat                  LlmApiFormat @default(OPENAI_CHAT_COMPLETIONS)
+  name                       String
+  apiKeyEncrypted            String
+  baseUrl                    String?
+  model                      String
+  supportsChat               Boolean      @default(true)
+  supportsToolCalling        Boolean      @default(false)
+  supportsStructuredOutput   Boolean      @default(false)
+  supportsVisionInput        Boolean      @default(false)
+  supportsImageGeneration    Boolean      @default(false)
+  supportsImageEditing       Boolean      @default(false)
+  supportsVideoGeneration    Boolean      @default(false)
+  supportsAudioTranscription Boolean      @default(false)
+  supportsEmbeddings         Boolean      @default(false)
+  chatEndpoint               String?
+  imageEndpoint              String?
+  videoEndpoint              String?
+  isActive                   Boolean      @default(true)
+  lastTestStatus             String?
+  lastTestError              String?
+  lastTestedAt               DateTime?
+  createdAt                  DateTime     @default(now())
+  updatedAt                  DateTime     @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   workspace    Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversationSettings WorkspaceAiModelSettings[] @relation("WorkspaceConversationModel")
+  referenceAnalysisSettings WorkspaceAiModelSettings[] @relation("WorkspaceReferenceAnalysisModel")
+  imageGenerationSettings WorkspaceAiModelSettings[] @relation("WorkspaceImageGenerationModel")
+  videoGenerationSettings WorkspaceAiModelSettings[] @relation("WorkspaceVideoGenerationModel")
+  visionAnalysisSettings WorkspaceAiModelSettings[] @relation("WorkspaceVisionAnalysisModel")
+  embeddingSettings WorkspaceAiModelSettings[] @relation("WorkspaceEmbeddingModel")
+  usageLogs AiModelUsageLog[]
 
   @@index([organizationId, workspaceId])
   @@index([workspaceId, provider])
@@ -373,8 +463,94 @@ model LlmIntegration {
 
 enum LlmProvider {
   CLAUDE
+  ANTHROPIC
   OPENAI
+  OPENAI_COMPATIBLE
+  GROQ
   CUSTOM
+}
+
+enum LlmApiFormat {
+  OPENAI_CHAT_COMPLETIONS
+  OPENAI_RESPONSES
+  OPENAI_IMAGES
+  OPENAI_VIDEOS
+  ANTHROPIC_MESSAGES
+  CUSTOM
+}
+
+model WorkspaceAiModelSettings {
+  id                                  String   @id @default(cuid())
+  workspaceId                         String   @unique
+  conversationModelIntegrationId      String?
+  referenceAnalysisModelIntegrationId String?
+  imageGenerationModelIntegrationId   String?
+  videoGenerationModelIntegrationId   String?
+  visionAnalysisModelIntegrationId    String?
+  embeddingModelIntegrationId         String?
+  createdAt                           DateTime @default(now())
+  updatedAt                           DateTime @updatedAt
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversationModel LlmIntegration? @relation("WorkspaceConversationModel", fields: [conversationModelIntegrationId], references: [id], onDelete: SetNull)
+  referenceAnalysisModel LlmIntegration? @relation("WorkspaceReferenceAnalysisModel", fields: [referenceAnalysisModelIntegrationId], references: [id], onDelete: SetNull)
+  imageGenerationModel LlmIntegration? @relation("WorkspaceImageGenerationModel", fields: [imageGenerationModelIntegrationId], references: [id], onDelete: SetNull)
+  videoGenerationModel LlmIntegration? @relation("WorkspaceVideoGenerationModel", fields: [videoGenerationModelIntegrationId], references: [id], onDelete: SetNull)
+  visionAnalysisModel LlmIntegration? @relation("WorkspaceVisionAnalysisModel", fields: [visionAnalysisModelIntegrationId], references: [id], onDelete: SetNull)
+  embeddingModel LlmIntegration? @relation("WorkspaceEmbeddingModel", fields: [embeddingModelIntegrationId], references: [id], onDelete: SetNull)
+
+  @@index([conversationModelIntegrationId])
+  @@index([referenceAnalysisModelIntegrationId])
+  @@index([imageGenerationModelIntegrationId])
+  @@index([videoGenerationModelIntegrationId])
+}
+
+model AiModelUsageLog {
+  id            String   @id @default(cuid())
+  workspaceId   String
+  userId        String?
+  integrationId String?
+  provider      String
+  model         String
+  operation     String
+  inputJson     Json?
+  outputJson    Json?
+  inputTokens   Int?
+  outputTokens  Int?
+  estimatedCost Float?
+  status        String
+  errorMessage  String?
+  createdAt     DateTime @default(now())
+
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  integration LlmIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, operation])
+  @@index([integrationId])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id             String   @id @default(cuid())
+  organizationId String?
+  workspaceId    String?
+  userId         String?
+  event          String
+  entityType     String
+  entityId       String?
+  status         String?
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  workspace    Workspace?    @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, event])
+  @@index([workspaceId, event])
+  @@index([entityType, entityId])
+  @@index([createdAt])
 }
 
 model Invitation {

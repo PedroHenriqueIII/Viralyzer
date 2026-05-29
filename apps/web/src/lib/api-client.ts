@@ -4,7 +4,6 @@ const AUTH_URL = process.env.NEXT_PUBLIC_AUTH_SERVICE_URL ?? "http://127.0.0.1:3
 const CORE_URL = process.env.NEXT_PUBLIC_CORE_SERVICE_URL ?? "http://127.0.0.1:3002"
 const AGENT_URL = process.env.NEXT_PUBLIC_AGENT_SERVICE_URL ?? "http://127.0.0.1:3003"
 const MEDIA_URL = process.env.NEXT_PUBLIC_MEDIA_SERVICE_URL ?? "http://127.0.0.1:3004"
-const PUBLISH_URL = process.env.NEXT_PUBLIC_PUBLISH_SERVICE_URL ?? "http://127.0.0.1:3005"
 
 export const authApi = axios.create({
   baseURL: AUTH_URL,
@@ -26,11 +25,6 @@ export const mediaApi = axios.create({
   withCredentials: true,
 })
 
-export const publishApi = axios.create({
-  baseURL: PUBLISH_URL,
-  withCredentials: true,
-})
-
 let accessToken: string | null = null
 let refreshPromise: Promise<string | null> | null = null
 
@@ -47,7 +41,7 @@ export function setAccessToken(token: string | null) {
     else localStorage.removeItem("viralyzer_access_token")
   }
 
-  for (const client of [authApi, coreApi, agentApi, mediaApi, publishApi]) {
+  for (const client of [authApi, coreApi, agentApi, mediaApi]) {
     if (token) {
       client.defaults.headers.common.Authorization = `Bearer ${token}`
     } else {
@@ -63,7 +57,7 @@ export function restoreAccessToken() {
   return token
 }
 
-for (const client of [authApi, coreApi, agentApi, mediaApi, publishApi]) {
+for (const client of [authApi, coreApi, agentApi, mediaApi]) {
   client.interceptors.request.use((config) => {
     const token = getStoredAccessToken()
     if (token) {
@@ -88,7 +82,7 @@ async function refreshAccessToken() {
   return token
 }
 
-for (const client of [coreApi, agentApi, mediaApi, publishApi]) {
+for (const client of [coreApi, agentApi, mediaApi]) {
   client.interceptors.response.use(
     (response) => response,
     async (error) => {

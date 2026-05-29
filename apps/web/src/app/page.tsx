@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { usePathname, useRouter } from "next/navigation"
 import FullCalendar from "@fullcalendar/react"
 import dayGridPlugin from "@fullcalendar/daygrid"
@@ -17,8 +17,6 @@ import {
   ExternalLink,
   FileText,
   GaugeCircle,
-  HelpCircle,
-  Inbox,
   ImageIcon,
   KeyRound,
   Link2,
@@ -33,7 +31,6 @@ import {
   Plug,
   Plus,
   RefreshCw,
-  Route,
   Save,
   Send,
   Settings2,
@@ -50,7 +47,6 @@ import {
   authApi,
   coreApi,
   mediaApi,
-  publishApi,
   restoreAccessToken,
   setAccessToken,
 } from "@/lib/api-client"
@@ -78,8 +74,16 @@ type InstagramAccount = {
 type Organization = {
   id: string
   name: string
+  plan?: string | null
   role: string
   workspaces: Workspace[]
+}
+
+type AgentConversation = {
+  id: string
+  title?: string | null
+  updatedAt?: string | null
+  proposals?: AgentPostProposal[]
 }
 
 type SessionPayload = {
@@ -94,10 +98,36 @@ type Post = {
   id: string
   title?: string | null
   caption?: string | null
+  hashtags?: string[]
+  mentions?: string[]
   status: string
   contentType: string
   scheduledAt?: string | null
+  queuedAt?: string | null
   mediaUrls: string[]
+  imagePrompt?: string | null
+  videoPrompt?: string | null
+  instagramAccount?: {
+    id: string
+    username: string
+    displayName?: string | null
+  } | null
+  mediaFiles?: AgentGeneratedMedia[]
+}
+
+type AgentPostProposal = {
+  id: string
+  status: "PENDING" | "APPROVED" | "REJECTED" | "SUPERSEDED"
+  title?: string | null
+  caption?: string | null
+  hashtags?: string[]
+  mediaUrls?: string[]
+  imagePrompt?: string | null
+  videoPrompt?: string | null
+  contentType: string
+  scheduledAt?: string | null
+  instagramAccountId?: string | null
+  createdAt?: string | null
 }
 
 type AgentGeneratedMedia = {
@@ -107,12 +137,28 @@ type AgentGeneratedMedia = {
   mimeType?: string
   fileName?: string | null
   status?: string
+  size?: number
+}
+
+type AgentInputMode = "text" | "audio"
+
+type AgentAttachment = AgentGeneratedMedia & {
+  localId?: string
+  file?: File
 }
 
 type ChatEntry = {
   role: "user" | "assistant"
   content: string
-  media?: AgentGeneratedMedia[]
+  media?: AgentAttachment[]
+}
+
+type AgentAction = {
+  label: string
+  detail: string
+  icon: LucideIcon
+  color: string
+  prompt: string
 }
 
 type BrandProfile = {
@@ -123,7 +169,26 @@ type BrandProfile = {
   contentGuidelines?: string | null
 }
 
-type ViewId = "agent" | "dashboard" | "posts" | "approvals" | "integrations" | "settings"
+type SuperAdminData = {
+  generatedAt: string
+  metrics: Record<string, number>
+  distributions: {
+    plans: Array<{ key: string; value: number; limits?: Record<string, number | null> }>
+    postsByStatus: Array<{ key: string; value: number }>
+    postsByType: Array<{ key: string; value: number }>
+    accountsByStatus: Array<{ key: string; value: number }>
+  }
+  health: Record<string, string>
+  users: any[]
+  workspaces: any[]
+  instagramAccounts: any[]
+  posts: any[]
+  conversations: any[]
+  publishLogs: any[]
+  media: any[]
+}
+
+type ViewId = "agent" | "dashboard" | "posts" | "approvals" | "integrations" | "settings" | "super-admin"
 
 const viewRoutes: Record<ViewId, string> = {
   agent: "/agent",
@@ -132,6 +197,7 @@ const viewRoutes: Record<ViewId, string> = {
   approvals: "/approvals",
   integrations: "/integrations",
   settings: "/settings",
+  "super-admin": "/super-admin",
 }
 
 const routeViews: Record<string, ViewId> = {
@@ -142,6 +208,7 @@ const routeViews: Record<string, ViewId> = {
   "/approvals": "approvals",
   "/integrations": "integrations",
   "/settings": "settings",
+  "/super-admin": "super-admin",
 }
 
 function viewFromPathname(pathname: string | null): ViewId {
@@ -149,11 +216,44 @@ function viewFromPathname(pathname: string | null): ViewId {
   return routeViews[normalized] ?? "agent"
 }
 
-function extractGeneratedMedia(toolResults: any[]): AgentGeneratedMedia[] {
+function extractGeneratedMedia(toolResults: any[]): AgentAttachment[] {
   return toolResults
     .filter((item) => ["generate_image", "generate_video"].includes(item?.toolName))
     .map((item) => item?.output?.media)
     .filter((media): media is AgentGeneratedMedia => Boolean(media?.url))
+}
+
+function chatEntriesFromAgentMessages(messages: any[]): ChatEntry[] {
+  return messages.map((message) => {
+    const content = message.content
+    const text = typeof content === "string" ? content : content?.text ?? ""
+    const generatedMedia = Array.isArray(content?.toolResults) ? extractGeneratedMedia(content.toolResults) : []
+    const attachments = Array.isArray(content?.attachments) ? content.attachments : []
+    return {
+      role: message.role === "ASSISTANT" ? "assistant" : "user",
+      content: text,
+      media: [...attachments, ...generatedMedia],
+    }
+  })
+}
+
+function generatedConversationTitle(seed?: string) {
+  const trimmed = seed?.trim()
+  if (trimmed) return trimmed.slice(0, 42)
+  return `Conversa ${new Date().toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}`
+}
+
+function createLocalAttachment(file: File): AgentAttachment {
+  const mimeType = file.type || "application/octet-stream"
+  return {
+    localId: `${Date.now()}-${file.name}`,
+    url: URL.createObjectURL(file),
+    file,
+    fileName: file.name,
+    mimeType,
+    size: file.size,
+    status: "LOCAL",
+  } as AgentAttachment & { size: number }
 }
 
 const initialPostForm = {
@@ -181,52 +281,23 @@ const navItems: Array<{ id: ViewId; label: string; icon: LucideIcon }> = [
   { id: "settings", label: "Configuracoes", icon: Settings2 },
 ]
 
-const quickActions = [
-  {
-    label: "CRM",
-    icon: UsersRound,
-    color: "#8A5FD0",
-    prompt: "Analise oportunidades de conteudo para nutrir leads do CRM.",
-  },
-  {
-    label: "Jornadas",
-    icon: Route,
-    color: "#E43E89",
-    prompt: "Crie uma jornada editorial para aquecer novos seguidores.",
-  },
-  {
-    label: "Campanhas",
-    icon: Megaphone,
-    color: "#F97316",
-    prompt: "Planeje uma campanha de Instagram para os proximos 7 dias.",
-  },
-  {
-    label: "Inbox",
-    icon: Inbox,
-    color: "#8A5FD0",
-    prompt: "Sugira respostas para comentarios e mensagens frequentes.",
-  },
-  {
-    label: "Help Desk",
-    icon: HelpCircle,
-    color: "#E43E89",
-    prompt: "Transforme duvidas de clientes em ideias de posts educativos.",
-  },
-  {
-    label: "Relatorios",
-    icon: BarChart3,
-    color: "#F97316",
-    prompt: "Resuma a performance dos posts e recomende proximas acoes.",
-  },
-]
-
 const statusTone: Record<string, string> = {
   DRAFT: "text-zinc-300 border-white/10 bg-white/[0.04]",
   PENDING_REVIEW: "text-orange-300 border-orange-400/20 bg-orange-400/10",
   APPROVED: "text-[#8A5FD0] border-[#8A5FD0]/30 bg-[#8A5FD0]/10",
   SCHEDULED: "text-[#E43E89] border-[#E43E89]/30 bg-[#E43E89]/10",
+  QUEUED: "text-sky-300 border-sky-400/20 bg-sky-400/10",
+  PUBLISHING: "text-cyan-300 border-cyan-400/20 bg-cyan-400/10",
   PUBLISHED: "text-emerald-300 border-emerald-400/20 bg-emerald-400/10",
   FAILED: "text-red-300 border-red-400/20 bg-red-400/10",
+  CANCELLED: "text-zinc-400 border-white/10 bg-white/[0.04]",
+  ARCHIVED: "text-zinc-500 border-white/10 bg-white/[0.03]",
+}
+
+const planMonthlyPostLimits: Record<string, number | null> = {
+  STARTER: 30,
+  PRO: 200,
+  AGENCY: null,
 }
 
 function errorMessage(error: unknown) {
@@ -236,6 +307,12 @@ function errorMessage(error: unknown) {
   }
   if (error instanceof Error) return error.message
   return "A requisicao falhou."
+}
+
+function postMediaUrls(post?: Post, fallback: string[] = []) {
+  const recordUrls = post?.mediaFiles?.map((media) => media.url).filter(Boolean) ?? []
+  const explicitUrls = post?.mediaUrls ?? fallback
+  return recordUrls.length > 0 ? recordUrls : explicitUrls
 }
 
 function normalizeSession(data: SessionPayload) {
@@ -258,23 +335,29 @@ function ViralyzerApp() {
   const [organizations, setOrganizations] = useState<Organization[]>([])
   const [posts, setPosts] = useState<Post[]>([])
   const [accounts, setAccounts] = useState<InstagramAccount[]>([])
+  const [agentConversations, setAgentConversations] = useState<AgentConversation[]>([])
   const [selectedPostId, setSelectedPostId] = useState<string | null>(null)
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null)
-  const [conversationTitle, setConversationTitle] = useState("Viralyzer AI")
+  const [conversationTitle, setConversationTitle] = useState("")
   const [message, setMessage] = useState("")
+  const [agentInputMode, setAgentInputMode] = useState<AgentInputMode>("text")
+  const [agentAttachments, setAgentAttachments] = useState<AgentAttachment[]>([])
   const [chatLog, setChatLog] = useState<ChatEntry[]>([])
+  const [agentProposals, setAgentProposals] = useState<AgentPostProposal[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [authForm, setAuthForm] = useState({
-    name: "Owner Demo",
-    email: "owner@viralyzer.dev",
-    password: "Password123!",
+    name: "",
+    email: "",
+    password: "",
   })
   const [postForm, setPostForm] = useState(initialPostForm)
   const [brandForm, setBrandForm] = useState<BrandProfile>(initialBrandForm)
   const [llmIntegrations, setLlmIntegrations] = useState<SavedLlmIntegration[]>([])
+  const [aiModelSettings, setAiModelSettings] = useState<AiModelSettings>({})
   const [selectedLlmIntegrationId, setSelectedLlmIntegrationId] = useState<string | null>(null)
+  const [superAdminData, setSuperAdminData] = useState<SuperAdminData | null>(null)
 
   const { organizationId, workspaceId, instagramAccountId, setActiveContext } = useWorkspaceStore()
 
@@ -315,14 +398,18 @@ function ViralyzerApp() {
   }, [])
 
   useEffect(() => {
+    if (user && view === "super-admin") void loadSuperAdmin()
+  }, [user, view])
+
+  useEffect(() => {
     if (llmIntegrations.length === 0) {
       setSelectedLlmIntegrationId(null)
       return
     }
-    if (!selectedLlmIntegrationId || !llmIntegrations.some((integration) => integration.id === selectedLlmIntegrationId)) {
-      setSelectedLlmIntegrationId(llmIntegrations[0].id)
+    if (!selectedLlmIntegrationId || !llmIntegrations.some((integration) => integration.id === selectedLlmIntegrationId && integration.supportsChat)) {
+      setSelectedLlmIntegrationId(aiModelSettings.conversationModelIntegrationId ?? llmIntegrations.find((integration) => integration.supportsChat)?.id ?? null)
     }
-  }, [llmIntegrations, selectedLlmIntegrationId])
+  }, [llmIntegrations, selectedLlmIntegrationId, aiModelSettings.conversationModelIntegrationId])
 
   async function loadSession() {
     setLoading(true)
@@ -343,7 +430,13 @@ function ViralyzerApp() {
           workspaceId: workspace.id,
           instagramAccountId: null,
         })
-        await Promise.all([loadPosts(org.id, workspace.id), loadAccounts(workspace.id), loadLlmIntegrations(workspace.id)]).catch((caught) => {
+        await Promise.all([
+          loadPosts(org.id, workspace.id),
+          loadAccounts(workspace.id),
+          loadLlmIntegrations(workspace.id),
+          loadAiModelSettings(workspace.id),
+          loadAgentConversations(workspace.id, true),
+        ]).catch((caught) => {
           setError(errorMessage(caught))
         })
       }
@@ -385,10 +478,76 @@ function ViralyzerApp() {
         provider: String(integration.provider).toLowerCase() as LlmProvider,
         name: integration.name,
         model: integration.model,
+        apiFormat: integration.apiFormat,
         baseUrl: integration.baseUrl ?? undefined,
+        chatEndpoint: integration.chatEndpoint ?? undefined,
+        imageEndpoint: integration.imageEndpoint ?? undefined,
+        videoEndpoint: integration.videoEndpoint ?? undefined,
         apiKeyMasked: integration.apiKeyMasked,
+        supportsChat: Boolean(integration.supportsChat),
+        supportsToolCalling: Boolean(integration.supportsToolCalling),
+        supportsStructuredOutput: Boolean(integration.supportsStructuredOutput),
+        supportsVisionInput: Boolean(integration.supportsVisionInput),
+        supportsImageGeneration: Boolean(integration.supportsImageGeneration),
+        supportsImageEditing: Boolean(integration.supportsImageEditing),
+        supportsVideoGeneration: Boolean(integration.supportsVideoGeneration),
+        supportsAudioTranscription: Boolean(integration.supportsAudioTranscription),
+        supportsEmbeddings: Boolean(integration.supportsEmbeddings),
+        lastTestStatus: integration.lastTestStatus,
+        lastTestError: integration.lastTestError,
       })),
     )
+  }
+
+  async function loadAiModelSettings(workspace = workspaceId) {
+    if (!workspace) return
+    const response = await coreApi.get(`/api/v1/workspaces/${workspace}/ai-model-settings`)
+    const nextSettings = response.data.data ?? {}
+    setAiModelSettings(nextSettings)
+    if (nextSettings.conversationModelIntegrationId) {
+      setSelectedLlmIntegrationId(nextSettings.conversationModelIntegrationId)
+    }
+  }
+
+  async function loadSuperAdmin() {
+    setLoading(true)
+    setError(null)
+    try {
+      const response = await coreApi.get("/api/v1/super-admin/overview")
+      setSuperAdminData(response.data.data)
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function loadAgentConversations(workspace = workspaceId, selectLatest = false) {
+    if (!workspace) return
+    const response = await agentApi.get("/conversations", { params: { workspaceId: workspace } })
+    const nextConversations = response.data.data.items ?? response.data.data ?? []
+    setAgentConversations(nextConversations)
+
+    if (selectLatest) {
+      const latestConversation = nextConversations[0]
+      if (latestConversation?.id) {
+        await openAgentConversation(latestConversation.id)
+      } else {
+        setActiveConversationId(null)
+        setConversationTitle("")
+        setChatLog([])
+        setAgentProposals([])
+      }
+    }
+  }
+
+  async function openAgentConversation(conversationId: string) {
+    const response = await agentApi.get(`/conversations/${conversationId}`)
+    const conversation = response.data.data
+    setActiveConversationId(conversation.id)
+    setConversationTitle(conversation.title ?? "")
+    setChatLog(chatEntriesFromAgentMessages(conversation.messages ?? []))
+    setAgentProposals((conversation.proposals ?? []).filter((proposal: AgentPostProposal) => proposal.status === "PENDING"))
   }
 
   async function submitAuth() {
@@ -476,9 +635,9 @@ function ViralyzerApp() {
     setError(null)
     setNotice(null)
     try {
-      await publishApi.post(`/publish/${selectedPost.id}`)
+      await coreApi.post(`/api/v1/posts/${selectedPost.id}/publish-now`)
       await loadPosts()
-      setNotice("Publicacao solicitada.")
+      setNotice("Publicacao enfileirada.")
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -548,6 +707,42 @@ function ViralyzerApp() {
     }
   }
 
+  async function uploadAgentAttachment(file: File, conversationId: string) {
+    if (!organizationId || !workspaceId) throw new Error("Contexto do workspace nao carregado.")
+    const uploadResponse = await mediaApi.post("/media/upload-url", {
+      fileName: file.name,
+      mimeType: file.type,
+      orgId: organizationId,
+      context: "reference",
+      contextId: conversationId,
+      workspaceId,
+      instagramAccountId: instagramAccountId ?? undefined,
+    })
+
+    const uploadData = uploadResponse.data.data
+    if (uploadData.mode === "presigned") {
+      await fetch(uploadData.url, {
+        method: "PUT",
+        headers: { "Content-Type": file.type },
+        body: file,
+      })
+    }
+
+    const confirmation = await mediaApi.post("/media/confirm-upload", {
+      key: uploadData.key,
+      url: uploadData.publicUrl ?? uploadData.url,
+      fileName: file.name,
+      size: file.size,
+      mimeType: file.type,
+      orgId: organizationId,
+      context: "reference",
+      contextId: conversationId,
+      workspaceId,
+      instagramAccountId: instagramAccountId ?? undefined,
+    })
+    return confirmation.data.data as AgentAttachment
+  }
+
   async function createAgentConversation() {
     if (!organizationId || !workspaceId || !user?.id) return
     setLoading(true)
@@ -558,11 +753,14 @@ function ViralyzerApp() {
         organizationId,
         workspaceId,
         userId: user.id,
-        title: conversationTitle.trim() || "Viralyzer AI",
+        title: generatedConversationTitle(conversationTitle),
       })
       setActiveConversationId(response.data.data.id)
-      setConversationTitle(response.data.data.title ?? "Viralyzer AI")
+      setConversationTitle(response.data.data.title ?? "")
       setChatLog([])
+      setAgentProposals([])
+      setAgentAttachments([])
+      await loadAgentConversations(workspaceId)
       setNotice("Conversa criada.")
     } catch (caught) {
       setError(errorMessage(caught))
@@ -578,9 +776,10 @@ function ViralyzerApp() {
     setNotice(null)
     try {
       const response = await agentApi.patch(`/conversations/${activeConversationId}`, {
-        title: conversationTitle.trim() || "Viralyzer AI",
+        title: generatedConversationTitle(conversationTitle),
       })
       setConversationTitle(response.data.data.title ?? conversationTitle)
+      await loadAgentConversations(workspaceId ?? undefined)
       setNotice("Conversa atualizada.")
     } catch (caught) {
       setError(errorMessage(caught))
@@ -597,9 +796,44 @@ function ViralyzerApp() {
     try {
       await agentApi.delete(`/conversations/${activeConversationId}`)
       setActiveConversationId(null)
-      setConversationTitle("Viralyzer AI")
+      setConversationTitle("")
       setChatLog([])
+      setAgentProposals([])
+      setAgentAttachments([])
+      await loadAgentConversations(workspaceId ?? undefined, true)
       setNotice("Conversa excluida.")
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function approveAgentProposal(proposalId: string) {
+    if (!activeConversationId) return
+    setLoading(true)
+    setError(null)
+    setNotice(null)
+    try {
+      await agentApi.post(`/proposals/${proposalId}/approve`)
+      await Promise.all([loadPosts(), openAgentConversation(activeConversationId), loadAgentConversations(workspaceId ?? undefined)])
+      setNotice("Proposta enviada para Posts.")
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function rejectAgentProposal(proposalId: string) {
+    if (!activeConversationId) return
+    setLoading(true)
+    setError(null)
+    setNotice(null)
+    try {
+      await agentApi.post(`/proposals/${proposalId}/reject`)
+      await openAgentConversation(activeConversationId)
+      setNotice("Proposta rejeitada.")
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -644,7 +878,7 @@ function ViralyzerApp() {
     }
   }
 
-  async function createDevAccount(payload?: { username?: string; displayName?: string; externalAccountId?: string; accessTokenEncrypted?: string }) {
+  async function createInstagramAccount(payload: { username: string; displayName: string; externalAccountId: string; accessTokenEncrypted: string }) {
     if (!workspaceId) {
       setError("Entre em um workspace antes de criar a conta.")
       return
@@ -654,13 +888,13 @@ function ViralyzerApp() {
     setNotice(null)
     try {
       await coreApi.post(`/api/v1/workspaces/${workspaceId}/instagram-accounts`, {
-        username: payload?.username || "viralyzer.demo",
-        displayName: payload?.displayName || payload?.username || "Viralyzer Demo",
-        externalAccountId: payload?.externalAccountId || `demo-${Date.now()}`,
-        accessTokenEncrypted: payload?.accessTokenEncrypted || "dev:token:placeholder",
+        username: payload.username,
+        displayName: payload.displayName,
+        externalAccountId: payload.externalAccountId,
+        accessTokenEncrypted: payload.accessTokenEncrypted,
       })
       await loadAccounts(workspaceId)
-      setNotice("Conta dev criada.")
+      setNotice("Conta criada.")
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -815,36 +1049,51 @@ function ViralyzerApp() {
   }
 
   async function sendAgentMessage() {
-    if (!organizationId || !workspaceId || !user?.id || !message.trim()) return
+    if (!organizationId || !workspaceId || !user?.id || (!message.trim() && agentAttachments.length === 0)) return
     const content = message.trim()
+    const pendingAttachments = agentAttachments
     setMessage("")
-    setChatLog((current) => [...current, { role: "user", content }])
+    setAgentAttachments([])
+    setChatLog((current) => [...current, { role: "user", content: content || (agentInputMode === "audio" ? "Audio enviado" : "Anexos enviados"), media: pendingAttachments }])
     setLoading(true)
     setError(null)
 
     try {
-      const conversations = activeConversationId ? null : await agentApi.get("/conversations", { params: { workspaceId } })
-      const existingConversation = conversations?.data.data.items?.[0] ?? conversations?.data.data?.[0]
       const createdConversation =
-        activeConversationId || existingConversation
+        activeConversationId
           ? null
           : (await agentApi.post("/conversations", {
               organizationId,
               workspaceId,
               userId: user.id,
-              title: conversationTitle.trim() || "Viralyzer AI",
+              title: generatedConversationTitle(conversationTitle || content),
             })).data.data
-      const conversationId = activeConversationId ?? existingConversation?.id ?? createdConversation.id
+      const conversationId = activeConversationId ?? createdConversation.id
       if (!activeConversationId) {
         setActiveConversationId(conversationId)
-        setConversationTitle(existingConversation?.title ?? createdConversation?.title ?? conversationTitle)
+        setConversationTitle(createdConversation?.title ?? "")
+        await loadAgentConversations(workspaceId)
       }
+
+      const uploadedAttachments = await Promise.all(
+        pendingAttachments.map(async (attachment) => attachment.file ? uploadAgentAttachment(attachment.file, conversationId) : attachment),
+      )
 
       const response = await agentApi.post(`/conversations/${conversationId}/messages`, {
         workspaceId,
         organizationId,
         userId: user?.id,
         message: content,
+        inputMode: agentInputMode,
+        attachments: uploadedAttachments.map((attachment) => ({
+          id: attachment.id,
+          url: attachment.url,
+          thumbnailUrl: attachment.thumbnailUrl,
+          mimeType: attachment.mimeType,
+          fileName: attachment.fileName,
+          size: attachment.size,
+          status: attachment.status,
+        })),
         llmIntegrationId: selectedLlmIntegration?.id ?? null,
       })
       const toolResults = response.data.data.toolResults ?? []
@@ -853,7 +1102,7 @@ function ViralyzerApp() {
         ...current,
         { role: "assistant", content: response.data.data.content ?? response.data.data.reply ?? "", media: generatedMedia },
       ])
-      await loadPosts()
+      await Promise.all([loadPosts(), loadAgentConversations(workspaceId), openAgentConversation(conversationId)])
     } catch (caught) {
       setError(errorMessage(caught))
     } finally {
@@ -900,6 +1149,7 @@ function ViralyzerApp() {
           user={user}
           organization={selectedOrganization}
           workspace={selectedWorkspace}
+          postsCount={posts.length}
           view={view}
           onView={setView}
           onNewPost={newPost}
@@ -912,7 +1162,7 @@ function ViralyzerApp() {
             workspaceName={selectedWorkspace?.name ?? "Workspace"}
             postsCount={posts.length}
             loading={loading}
-            onRefresh={() => Promise.all([loadPosts(), loadAccounts(), loadLlmIntegrations()])}
+            onRefresh={() => view === "super-admin" ? loadSuperAdmin() : Promise.all([loadPosts(), loadAccounts(), loadLlmIntegrations(), loadAiModelSettings(), loadAgentConversations()])}
             onNewPost={newPost}
           />
 
@@ -923,17 +1173,31 @@ function ViralyzerApp() {
               <AgentHome
                 message={message}
                 setMessage={setMessage}
+                inputMode={agentInputMode}
+                setInputMode={setAgentInputMode}
+                attachments={agentAttachments}
+                setAttachments={setAgentAttachments}
                 chatLog={chatLog}
+                proposals={agentProposals}
                 loading={loading}
+                user={user}
+                organization={selectedOrganization}
+                workspace={selectedWorkspace}
+                accounts={accounts}
+                posts={posts}
+                conversations={agentConversations}
                 activeConversationId={activeConversationId}
                 conversationTitle={conversationTitle}
                 setConversationTitle={setConversationTitle}
                 llmIntegrations={llmIntegrations}
                 selectedLlmIntegrationId={selectedLlmIntegrationId}
                 onSelectLlmIntegration={setSelectedLlmIntegrationId}
+                onSelectConversation={openAgentConversation}
                 onCreateConversation={createAgentConversation}
                 onRenameConversation={renameAgentConversation}
                 onDeleteConversation={deleteAgentConversation}
+                onApproveProposal={approveAgentProposal}
+                onRejectProposal={rejectAgentProposal}
                 onSend={sendAgentMessage}
               />
             )}
@@ -973,6 +1237,7 @@ function ViralyzerApp() {
               <div className="page-content h-full">
                 <Integrations
                 llmIntegrations={llmIntegrations}
+                aiModelSettings={aiModelSettings}
                 selectedLlmIntegrationId={selectedLlmIntegrationId}
                 setSelectedLlmIntegrationId={setSelectedLlmIntegrationId}
                 workspaceId={workspaceId}
@@ -986,6 +1251,7 @@ function ViralyzerApp() {
                     setNotice(null)
                     const response = await coreApi.post(`/api/v1/workspaces/${workspaceId}/llm-integrations`, payload)
                     await loadLlmIntegrations(workspaceId)
+                    await loadAiModelSettings(workspaceId)
                     setNotice("Modelo de IA cadastrado.")
                     return response.data.data
                   } catch (caught) {
@@ -999,6 +1265,7 @@ function ViralyzerApp() {
                     setNotice(null)
                     const response = await coreApi.patch(`/api/v1/llm-integrations/${id}`, payload)
                     await loadLlmIntegrations(workspaceId ?? undefined)
+                    await loadAiModelSettings(workspaceId ?? undefined)
                     setNotice("Modelo de IA atualizado.")
                     return response.data.data
                   } catch (caught) {
@@ -1012,7 +1279,32 @@ function ViralyzerApp() {
                     setNotice(null)
                     await coreApi.delete(`/api/v1/llm-integrations/${id}`)
                     await loadLlmIntegrations(workspaceId ?? undefined)
+                    await loadAiModelSettings(workspaceId ?? undefined)
                     setNotice("Modelo de IA removido.")
+                  } catch (caught) {
+                    setError(errorMessage(caught))
+                  }
+                }}
+                onTestLlmIntegration={async (id) => {
+                  try {
+                    setError(null)
+                    setNotice(null)
+                    const response = await coreApi.post(`/api/v1/llm-integrations/${id}/test`)
+                    await loadLlmIntegrations(workspaceId ?? undefined)
+                    setNotice(response.data.data.results?.some((item: any) => item.status === "failed") ? "Teste concluido com avisos." : "Teste da integracao concluido.")
+                  } catch (caught) {
+                    setError(errorMessage(caught))
+                  }
+                }}
+                onUpdateAiModelSettings={async (payload) => {
+                  if (!workspaceId) return
+                  try {
+                    setError(null)
+                    setNotice(null)
+                    const response = await coreApi.patch(`/api/v1/workspaces/${workspaceId}/ai-model-settings`, payload)
+                    setAiModelSettings(response.data.data)
+                    setSelectedLlmIntegrationId(response.data.data.conversationModelIntegrationId ?? null)
+                    setNotice("Configuracao de modelos atualizada.")
                   } catch (caught) {
                     setError(errorMessage(caught))
                   }
@@ -1039,13 +1331,19 @@ function ViralyzerApp() {
                 onCreateWorkspace={createWorkspace}
                 onUpdateWorkspace={updateWorkspaceName}
                 onDeleteWorkspace={deleteWorkspace}
-                onCreateAccount={createDevAccount}
+                onCreateAccount={createInstagramAccount}
                 onUpdateAccount={updateInstagramAccount}
                 onDeleteAccount={deleteInstagramAccount}
                 onSaveBrand={saveBrandProfile}
                 onDeleteBrand={deleteBrandProfile}
                 onSelectAccount={(id) => setActiveContext({ instagramAccountId: id })}
                 />
+              </div>
+            )}
+
+            {view === "super-admin" && (
+              <div className="page-content h-full">
+                <SuperAdminPanel data={superAdminData} loading={loading} onRefresh={loadSuperAdmin} />
               </div>
             )}
           </div>
@@ -1151,6 +1449,7 @@ function Sidebar({
   user,
   organization,
   workspace,
+  postsCount,
   view,
   onView,
   onNewPost,
@@ -1158,10 +1457,15 @@ function Sidebar({
   user: User
   organization?: Organization
   workspace?: Workspace
+  postsCount: number
   view: ViewId
   onView: (view: ViewId) => void
   onNewPost: () => void
 }) {
+  const plan = organization?.plan ?? "STARTER"
+  const monthlyLimit = planMonthlyPostLimits[plan] ?? null
+  const usagePercent = monthlyLimit ? Math.min(Math.round((postsCount / monthlyLimit) * 100), 100) : null
+
   return (
     <aside className="modern-sidebar hidden h-full w-[232px] shrink-0 flex-col rounded-r-[22px] px-4 py-5 md:flex">
       <div className="workspace-switcher mb-7 rounded-[18px] p-4">
@@ -1214,31 +1518,26 @@ function Sidebar({
       </nav>
 
       <div className="mt-auto space-y-3">
-        <button
-          type="button"
-          className="primary-gradient-button flex w-full items-center justify-center gap-2 rounded-[14px] px-3 py-2.5 text-sm font-semibold text-white"
-        >
-          <Zap size={15} />
-          Fazer upgrade
-        </button>
-
         <div className="flex items-center gap-2">
           <div className="flex size-8 items-center justify-center rounded-full bg-[#8A5FD0] text-sm font-semibold">
             {user.name.slice(0, 1).toUpperCase()}
           </div>
           <div className="min-w-0">
             <p className="truncate text-sm text-white">{user.name}</p>
-            <p className="text-[11px] text-zinc-500">Free</p>
+            <p className="text-[11px] text-zinc-500">{plan}</p>
           </div>
         </div>
 
         <div className="rounded-[16px] bg-white/[0.045] p-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
           <div className="mb-2 flex items-center justify-between text-[11px] uppercase text-zinc-500">
-            <span>Consumo</span>
-            <span>42%</span>
+            <span>Posts</span>
+            <span>{monthlyLimit ? `${postsCount}/${monthlyLimit}` : `${postsCount}`}</span>
           </div>
           <div className="h-1 rounded-full bg-white/[0.08]">
-            <div className="h-1 w-[42%] rounded-full bg-[linear-gradient(90deg,#8A5FD0,#E43E89)]" />
+            <div
+              className="h-1 rounded-full bg-[linear-gradient(90deg,#8A5FD0,#E43E89)]"
+              style={{ width: `${usagePercent ?? 100}%` }}
+            />
           </div>
         </div>
       </div>
@@ -1304,38 +1603,181 @@ function StatusToast({ error, notice }: { error: string | null; notice: string |
   )
 }
 
+function formatMetric(value: unknown) {
+  if (typeof value !== "number") return "0"
+  return new Intl.NumberFormat("pt-BR").format(value)
+}
+
+function formatCurrencyUsd(value: unknown) {
+  const amount = typeof value === "number" ? value : 0
+  return new Intl.NumberFormat("pt-BR", { style: "currency", currency: "USD" }).format(amount)
+}
+
+function formatBytes(value: unknown) {
+  const bytes = typeof value === "number" ? value : 0
+  if (bytes < 1024) return `${bytes} B`
+  const units = ["KB", "MB", "GB", "TB"]
+  let size = bytes / 1024
+  let index = 0
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024
+    index += 1
+  }
+  return `${size.toFixed(size >= 10 ? 1 : 2)} ${units[index]}`
+}
+
 function AgentHome({
   message,
   setMessage,
+  inputMode,
+  setInputMode,
+  attachments,
+  setAttachments,
   chatLog,
+  proposals,
   loading,
+  user,
+  organization,
+  workspace,
+  accounts,
+  posts,
+  conversations,
   activeConversationId,
   conversationTitle,
   setConversationTitle,
   llmIntegrations,
   selectedLlmIntegrationId,
   onSelectLlmIntegration,
+  onSelectConversation,
   onCreateConversation,
   onRenameConversation,
   onDeleteConversation,
+  onApproveProposal,
+  onRejectProposal,
   onSend,
 }: {
   message: string
   setMessage: (message: string) => void
+  inputMode: AgentInputMode
+  setInputMode: (mode: AgentInputMode) => void
+  attachments: AgentAttachment[]
+  setAttachments: (attachments: AgentAttachment[] | ((attachments: AgentAttachment[]) => AgentAttachment[])) => void
   chatLog: ChatEntry[]
+  proposals: AgentPostProposal[]
   loading: boolean
+  user: User
+  organization?: Organization
+  workspace?: Workspace
+  accounts: InstagramAccount[]
+  posts: Post[]
+  conversations: AgentConversation[]
   activeConversationId: string | null
   conversationTitle: string
   setConversationTitle: (title: string) => void
   llmIntegrations: SavedLlmIntegration[]
   selectedLlmIntegrationId: string | null
   onSelectLlmIntegration: (id: string | null) => void
+  onSelectConversation: (id: string) => void
   onCreateConversation: () => void
   onRenameConversation: () => void
   onDeleteConversation: () => void
+  onApproveProposal: (proposalId: string) => void
+  onRejectProposal: (proposalId: string) => void
   onSend: () => void
 }) {
+  const imageInputRef = useRef<HTMLInputElement | null>(null)
+  const videoInputRef = useRef<HTMLInputElement | null>(null)
+  const audioInputRef = useRef<HTMLInputElement | null>(null)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const [recording, setRecording] = useState(false)
   const selectedLlm = llmIntegrations.find((integration) => integration.id === selectedLlmIntegrationId)
+  const chatLlmIntegrations = llmIntegrations.filter((integration) => integration.supportsChat)
+  const activeAccount = accounts[0]
+  const scheduledPosts = posts.filter((post) => post.status === "SCHEDULED").length
+  const reviewPosts = posts.filter((post) => post.status === "PENDING_REVIEW").length
+  const publishedPosts = posts.filter((post) => post.status === "PUBLISHED").length
+  const agentStatus = selectedLlm
+    ? `${selectedLlm.provider.toUpperCase()} · ${selectedLlm.model}`
+    : `${llmIntegrations.length} modelos cadastrados`
+  const actionItems: AgentAction[] = [
+    {
+      label: "Posts",
+      detail: `${posts.length} no workspace`,
+      icon: FileText,
+      color: "#8A5FD0",
+      prompt: `Analise os ${posts.length} posts do workspace ${workspace?.name ?? ""} e recomende proximas acoes.`,
+    },
+    {
+      label: "Calendario",
+      detail: `${scheduledPosts} agendados`,
+      icon: CalendarDays,
+      color: "#E43E89",
+      prompt: `Revise o calendario editorial com ${scheduledPosts} posts agendados e aponte lacunas de publicacao.`,
+    },
+    {
+      label: "Aprovacoes",
+      detail: `${reviewPosts} em revisao`,
+      icon: CheckCircle2,
+      color: "#F97316",
+      prompt: `Liste prioridades para aprovar os ${reviewPosts} posts em revisao.`,
+    },
+    {
+      label: "Conta",
+      detail: activeAccount ? `@${activeAccount.username}` : "Nenhuma conta",
+      icon: UsersRound,
+      color: "#8A5FD0",
+      prompt: activeAccount
+        ? `Use o contexto da conta @${activeAccount.username} para sugerir ideias de conteudo.`
+        : "Oriente quais dados faltam para conectar uma conta Instagram ao workspace.",
+    },
+    {
+      label: "Modelos",
+      detail: `${llmIntegrations.length} cadastrados`,
+      icon: BrainCircuit,
+      color: "#E43E89",
+      prompt: `Compare os ${llmIntegrations.length} modelos de IA cadastrados e recomende qual usar para criar posts.`,
+    },
+    {
+      label: "Publicados",
+      detail: `${publishedPosts} publicados`,
+      icon: BarChart3,
+      color: "#F97316",
+      prompt: `Com base nos ${publishedPosts} posts publicados carregados no sistema, sugira proximos testes editoriais.`,
+    },
+  ]
+
+  function addFiles(files: FileList | null) {
+    if (!files?.length) return
+    setAttachments((current) => [...current, ...Array.from(files).map(createLocalAttachment)])
+  }
+
+  function removeAttachment(localIdOrUrl: string) {
+    setAttachments((current) => current.filter((attachment) => (attachment.localId ?? attachment.url) !== localIdOrUrl))
+  }
+
+  async function toggleRecording() {
+    if (recording) {
+      recorderRef.current?.stop()
+      return
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    const recorder = new MediaRecorder(stream)
+    chunksRef.current = []
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) chunksRef.current.push(event.data)
+    }
+    recorder.onstop = () => {
+      const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" })
+      const file = new File([blob], `audio-${Date.now()}.webm`, { type: blob.type })
+      setAttachments((current) => [...current, createLocalAttachment(file)])
+      stream.getTracks().forEach((track) => track.stop())
+      setRecording(false)
+    }
+    recorderRef.current = recorder
+    recorder.start()
+    setRecording(true)
+  }
 
   return (
     <section className="agent-shell flex h-full flex-col items-center justify-center overflow-hidden px-4 py-7">
@@ -1344,17 +1786,17 @@ function AgentHome({
           <div className="agent-blob" />
         </div>
         <span className="rounded-full bg-[#8A5FD0]/10 px-3.5 py-1.5 text-[11px] uppercase tracking-[0.1em] text-[#c9b6ff] shadow-[inset_0_0_0_1px_rgba(138,95,208,0.22)]">
-          Neural Core · Online
+          {agentStatus}
         </span>
         <div className="text-center">
-          <h1 className="text-[36px] font-semibold leading-tight text-white">Ola, sou a <span className="text-gradient">Viralyzer AI</span></h1>
+          <h1 className="text-[36px] font-semibold leading-tight text-white">Ola, {user.name.split(" ")[0]}</h1>
           <p className="mx-auto mt-3 max-w-[500px] text-sm leading-6 text-zinc-400">
-            Planejo conteudo, organizo campanhas e publico ideias com contexto do seu workspace.
+            {workspace?.name ? `${workspace.name} · ${organization?.name ?? "organizacao"} · ${posts.length} posts carregados` : "Nenhum workspace carregado."}
           </p>
         </div>
 
         <div className="flex flex-wrap justify-center gap-2">
-          {quickActions.map((action) => {
+          {actionItems.map((action) => {
             const Icon = action.icon
             return (
               <button
@@ -1362,9 +1804,11 @@ function AgentHome({
                 type="button"
                 onClick={() => setMessage(action.prompt)}
                 className="flex items-center gap-2 rounded-full bg-white/[0.06] px-3.5 py-2 text-[13px] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] hover:-translate-y-0.5 hover:bg-[#8A5FD0]/15"
+                title={action.detail}
               >
                 <Icon size={15} style={{ color: action.color }} />
-                {action.label}
+                <span>{action.label}</span>
+                <span className="max-w-[120px] truncate text-[11px] text-zinc-500">{action.detail}</span>
               </button>
             )
           })}
@@ -1383,6 +1827,7 @@ function AgentHome({
                     {entry.media.map((media) => {
                       const isImage = media.mimeType?.startsWith("image/") || media.url.startsWith("data:image")
                       const isVideo = media.mimeType?.startsWith("video/")
+                      const isAudio = media.mimeType?.startsWith("audio/")
                       return (
                         <a
                           key={media.id ?? media.url}
@@ -1396,6 +1841,10 @@ function AgentHome({
                             <img src={media.url} alt={media.fileName ?? "Midia gerada"} className="aspect-square w-full object-cover" />
                           ) : isVideo && !media.url.includes("api.openai.com") ? (
                             <video src={media.url} controls className="aspect-video w-full bg-black object-cover" />
+                          ) : isAudio ? (
+                            <div className="flex min-h-24 items-center justify-center bg-white/[0.04] px-3">
+                              <audio src={media.url} controls className="w-full" />
+                            </div>
                           ) : (
                             <div className="flex min-h-28 items-center justify-center bg-white/[0.04]">
                               {isVideo ? <Video size={24} className="text-[#E43E89]" /> : <ImageIcon size={24} className="text-[#8A5FD0]" />}
@@ -1414,12 +1863,94 @@ function AgentHome({
             ))}
           </div>
         )}
+
+        {proposals.length > 0 && (
+          <div className="w-full max-w-[720px] space-y-3 rounded-[20px] bg-[#151515]/90 p-4 shadow-[inset_0_0_0_1px_rgba(138,95,208,0.18),0_18px_60px_rgba(0,0,0,0.22)]">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] uppercase tracking-[0.08em] text-[#c9b6ff]">Proposta pendente</p>
+                <p className="mt-1 text-sm text-zinc-400">Aprove para enviar para Posts como PENDING_REVIEW.</p>
+              </div>
+              <span className="rounded-full bg-[#8A5FD0]/15 px-3 py-1 text-xs text-[#c9b6ff]">{proposals.length}</span>
+            </div>
+            {proposals.map((proposal) => (
+              <article key={proposal.id} className="rounded-[16px] bg-white/[0.045] p-4 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="truncate text-sm font-semibold text-white">{proposal.title || `${proposal.contentType} proposto`}</h3>
+                    <p className="mt-1 text-xs text-zinc-500">{proposal.scheduledAt ? new Date(proposal.scheduledAt).toLocaleString("pt-BR") : "Sem agendamento"}</p>
+                  </div>
+                  <span className="rounded-full bg-orange-400/10 px-2.5 py-1 text-[11px] font-medium text-orange-200">{proposal.status}</span>
+                </div>
+                <p className="line-clamp-4 text-sm leading-6 text-zinc-300">{proposal.caption || proposal.imagePrompt || proposal.videoPrompt || "Sem texto definido."}</p>
+                {proposal.hashtags && proposal.hashtags.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {proposal.hashtags.slice(0, 8).map((tag) => (
+                      <span key={tag} className="rounded-full bg-black/25 px-2 py-1 text-[11px] text-zinc-400">{tag.startsWith("#") ? tag : `#${tag}`}</span>
+                    ))}
+                  </div>
+                )}
+                {proposal.mediaUrls && proposal.mediaUrls.length > 0 && (
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                    {proposal.mediaUrls.slice(0, 2).map((url) => (
+                      <a key={url} href={url} target="_blank" rel="noreferrer" className="truncate rounded-[12px] bg-black/30 px-3 py-2 text-xs text-zinc-400 hover:text-white">
+                        {url}
+                      </a>
+                    ))}
+                  </div>
+                )}
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onApproveProposal(proposal.id)}
+                    disabled={loading}
+                    className="btn-primary rounded-[10px] bg-[#8A5FD0] px-3 py-2 text-xs font-semibold text-white hover:bg-[#E43E89] disabled:opacity-50"
+                  >
+                    Aprovar proposta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMessage(`Ajuste a proposta ${proposal.id}: `)}
+                    disabled={loading}
+                    className="rounded-[10px] border border-white/10 px-3 py-2 text-xs text-zinc-200 hover:bg-white/[0.06] disabled:opacity-50"
+                  >
+                    Ajustar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRejectProposal(proposal.id)}
+                    disabled={loading}
+                    className="rounded-[10px] border border-red-400/20 px-3 py-2 text-xs text-red-200 hover:bg-red-400/10 disabled:opacity-50"
+                  >
+                    Rejeitar
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="composer-shell group w-full max-w-[720px] rounded-[22px] p-3">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <MessageSquare size={14} className="shrink-0 text-[#8A5FD0]" />
+            {conversations.length > 0 && (
+              <select
+                value={activeConversationId ?? ""}
+                onChange={(event) => {
+                  if (event.target.value) void onSelectConversation(event.target.value)
+                }}
+                className="max-w-[180px] rounded-full border-0 bg-white/[0.065] px-3 py-1.5 text-xs text-zinc-200 outline-none shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
+                aria-label="Conversas"
+              >
+                {conversations.map((conversation) => (
+                  <option key={conversation.id} value={conversation.id}>
+                    {conversation.title || conversation.id}
+                  </option>
+                ))}
+              </select>
+            )}
             <input
               value={conversationTitle}
               onChange={(event) => setConversationTitle(event.target.value)}
@@ -1481,19 +2012,54 @@ function AgentHome({
           rows={2}
           className="max-h-28 min-h-12 w-full resize-none border-0 bg-transparent text-sm text-zinc-100 outline-none placeholder:text-zinc-600"
         />
+        {attachments.length > 0 && (
+          <div className="mt-3 grid gap-2 sm:grid-cols-3">
+            {attachments.map((attachment) => {
+              const key = attachment.localId ?? attachment.url
+              const isImage = attachment.mimeType?.startsWith("image/")
+              const isVideo = attachment.mimeType?.startsWith("video/")
+              const isAudio = attachment.mimeType?.startsWith("audio/")
+              return (
+                <div key={key} className="relative overflow-hidden rounded-[14px] bg-black/30 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)]">
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(key)}
+                    className="absolute right-2 top-2 z-10 grid size-6 place-items-center rounded-full bg-black/70 text-white hover:bg-red-500"
+                    aria-label="Remover anexo"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                  {isImage ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={attachment.url} alt={attachment.fileName ?? "Imagem anexada"} className="aspect-square w-full object-cover" />
+                  ) : isVideo ? (
+                    <video src={attachment.url} controls className="aspect-video w-full bg-black object-cover" />
+                  ) : isAudio ? (
+                    <div className="flex min-h-24 items-center justify-center px-3">
+                      <audio src={attachment.url} controls className="w-full" />
+                    </div>
+                  ) : (
+                    <div className="flex min-h-24 items-center justify-center text-xs text-zinc-500">{attachment.fileName}</div>
+                  )}
+                  <div className="truncate px-3 py-2 text-[11px] text-zinc-400">{attachment.fileName}</div>
+                </div>
+              )
+            })}
+          </div>
+        )}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2">
             <BrainCircuit size={14} className="text-[#E43E89]" />
             <select
               value={selectedLlmIntegrationId ?? ""}
               onChange={(event) => onSelectLlmIntegration(event.target.value || null)}
-              disabled={llmIntegrations.length === 0}
+              disabled={chatLlmIntegrations.length === 0}
               className="max-w-[220px] rounded-full border-0 bg-white/[0.065] px-3 py-1.5 text-xs text-zinc-200 outline-none shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] focus:shadow-[0_0_0_3px_rgba(138,95,208,0.08),inset_0_0_0_1px_rgba(138,95,208,0.45)] disabled:text-zinc-600"
             >
-              {llmIntegrations.length === 0 ? (
-                <option value="">Viralyzer AI nativo</option>
+              {chatLlmIntegrations.length === 0 ? (
+                <option value="">Nenhum modelo de conversa</option>
               ) : (
-                llmIntegrations.map((integration) => (
+                chatLlmIntegrations.map((integration) => (
                   <option key={integration.id} value={integration.id}>
                     {integration.name} · {integration.model}
                   </option>
@@ -1503,19 +2069,49 @@ function AgentHome({
             {selectedLlm && <span className="hidden truncate text-[11px] text-zinc-600 sm:inline">{selectedLlm.provider}</span>}
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" className="flex items-center gap-1 rounded-full px-2 py-1 text-xs text-zinc-400">
-              <Sparkles size={14} className="text-[#F97316]" />
-              Viralyzer AI
-              <ChevronDown size={13} />
-            </button>
-            <span className="rounded-full bg-[#8A5FD0] px-3 py-1 text-xs font-semibold text-white">Texto</span>
-            <button type="button" className="icon-button grid size-8 place-items-center rounded-full text-zinc-400" aria-label="Voz">
-              <Mic2 size={15} />
+            <input ref={imageInputRef} type="file" accept="image/*" multiple hidden onChange={(event) => addFiles(event.target.files)} />
+            <input ref={videoInputRef} type="file" accept="video/*" multiple hidden onChange={(event) => addFiles(event.target.files)} />
+            <input ref={audioInputRef} type="file" accept="audio/*" hidden onChange={(event) => addFiles(event.target.files)} />
+            <button
+              type="button"
+              onClick={() => setInputMode("text")}
+              className={`rounded-full px-3 py-1 text-xs font-semibold ${inputMode === "text" ? "bg-[#8A5FD0] text-white" : "bg-white/[0.06] text-zinc-400 hover:text-white"}`}
+            >
+              Texto
             </button>
             <button
               type="button"
+              onClick={() => setInputMode("audio")}
+              className={`icon-button grid size-8 place-items-center rounded-full ${inputMode === "audio" ? "bg-[#8A5FD0] text-white" : "text-zinc-400"}`}
+              aria-label="Modo voz"
+            >
+              <Mic2 size={15} />
+            </button>
+            <button type="button" onClick={() => imageInputRef.current?.click()} className="icon-button grid size-8 place-items-center rounded-full text-zinc-400 hover:text-white" aria-label="Anexar imagem">
+              <ImageIcon size={15} />
+            </button>
+            <button type="button" onClick={() => videoInputRef.current?.click()} className="icon-button grid size-8 place-items-center rounded-full text-zinc-400 hover:text-white" aria-label="Anexar video">
+              <Video size={15} />
+            </button>
+            {inputMode === "audio" && (
+              <>
+                <button type="button" onClick={() => audioInputRef.current?.click()} className="icon-button grid size-8 place-items-center rounded-full text-zinc-400 hover:text-white" aria-label="Anexar audio">
+                  <Upload size={15} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void toggleRecording().catch(() => window.alert("Nao foi possivel acessar o microfone."))}
+                  className={`grid size-8 place-items-center rounded-full ${recording ? "bg-red-500 text-white" : "bg-white/[0.06] text-zinc-300 hover:text-white"}`}
+                  aria-label={recording ? "Parar gravacao" : "Gravar audio"}
+                >
+                  {recording ? <Loader2 size={15} className="animate-spin" /> : <Mic2 size={15} />}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
               onClick={onSend}
-              disabled={loading || !message.trim()}
+              disabled={loading || (!message.trim() && attachments.length === 0)}
               className="primary-gradient-button grid size-9 place-items-center rounded-full text-white disabled:cursor-not-allowed disabled:opacity-50"
               aria-label="Enviar"
             >
@@ -1525,6 +2121,269 @@ function AgentHome({
         </div>
       </div>
     </section>
+  )
+}
+
+function SuperAdminPanel({ data, loading, onRefresh }: { data: SuperAdminData | null; loading: boolean; onRefresh: () => Promise<void> }) {
+  const [tab, setTab] = useState<"overview" | "customers" | "instagram" | "content" | "agent" | "system">("overview")
+  const metrics = data?.metrics ?? {}
+  const metricCards = [
+    ["Usuarios", "totalUsers", UsersRound, "#8A5FD0"],
+    ["Workspaces", "totalWorkspaces", LayoutDashboard, "#E43E89"],
+    ["Instagram", "totalInstagramAccounts", Plug, "#F97316"],
+    ["Posts", "totalPosts", FileText, "#8A5FD0"],
+    ["Agendados", "scheduledPosts", CalendarDays, "#E43E89"],
+    ["Publicados", "publishedPosts", CheckCircle2, "#10b981"],
+    ["Falhas", "failedPosts", GaugeCircle, "#ef4444"],
+    ["Conversas IA", "agentConversations", Bot, "#8A5FD0"],
+    ["Tokens estimados", "estimatedTokens", BrainCircuit, "#E43E89"],
+    ["Custo IA", "estimatedCostUsd", Sparkles, "#F97316"],
+    ["Contas com problema", "accountsWithProblems", Webhook, "#ef4444"],
+    ["Fila pendente", "pendingPublishQueue", RefreshCw, "#F97316"],
+  ] as const
+
+  async function updatePlan(organizationId: string, plan: string) {
+    await coreApi.patch(`/api/v1/super-admin/organizations/${organizationId}/plan`, { plan })
+    await onRefresh()
+  }
+
+  async function updateAccountStatus(accountId: string, status: string) {
+    await coreApi.patch(`/api/v1/super-admin/instagram-accounts/${accountId}/status`, { status })
+    await onRefresh()
+  }
+
+  async function updatePostStatus(postId: string, status: string) {
+    await coreApi.patch(`/api/v1/super-admin/posts/${postId}/status`, { status })
+    await onRefresh()
+  }
+
+  if (!data && loading) {
+    return (
+      <section className="grid h-full place-items-center">
+        <Loader2 className="animate-spin text-[#8A5FD0]" />
+      </section>
+    )
+  }
+
+  if (!data) {
+    return (
+      <section className="h-full overflow-y-auto px-4 py-6 md:px-7">
+        <div className="surface-card p-6">
+          <p className="text-sm text-zinc-300">Dados SuperAdmin indisponiveis.</p>
+          <button type="button" onClick={() => void onRefresh()} className="btn-primary mt-4 rounded-[10px] bg-[#8A5FD0] px-4 py-2 text-sm font-semibold text-white">
+            Carregar painel
+          </button>
+        </div>
+      </section>
+    )
+  }
+
+  return (
+    <section className="h-full overflow-y-auto px-4 py-6 md:px-7">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <p className="text-[11px] uppercase tracking-[0.08em] text-zinc-500">Operacao global</p>
+          <h1 className="mt-1 text-xl font-semibold text-white">SuperAdmin</h1>
+          <p className="mt-2 text-sm text-zinc-500">Atualizado em {new Date(data.generatedAt).toLocaleString("pt-BR")}</p>
+        </div>
+        <button type="button" onClick={() => void onRefresh()} className="primary-gradient-button flex items-center gap-2 rounded-[12px] px-4 py-2 text-sm font-semibold text-white">
+          {loading ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
+          Atualizar
+        </button>
+      </div>
+
+      <div className="mb-6 flex flex-wrap gap-2">
+        {[
+          ["overview", "Dashboard"],
+          ["customers", "Clientes"],
+          ["instagram", "Instagram"],
+          ["content", "Conteudos"],
+          ["agent", "Agente IA"],
+          ["system", "Sistema"],
+        ].map(([id, label]) => (
+          <button key={id} type="button" onClick={() => setTab(id as any)} className={`rounded-full px-4 py-2 text-sm ${tab === id ? "bg-[#8A5FD0] text-white" : "bg-white/[0.05] text-zinc-400 hover:text-white"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "overview" && (
+        <div className="space-y-6">
+          <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-4">
+            {metricCards.map(([label, key, Icon, color]) => (
+              <div key={key} className="surface-card p-4">
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] uppercase tracking-[0.08em] text-zinc-500">{label}</p>
+                  <Icon size={18} style={{ color }} />
+                </div>
+                <p className="mt-3 text-2xl font-semibold text-white">{key === "estimatedCostUsd" ? formatCurrencyUsd(metrics[key]) : formatMetric(metrics[key])}</p>
+              </div>
+            ))}
+          </div>
+          <div className="grid gap-4 xl:grid-cols-2">
+            <DistributionCard title="Posts por status" items={data.distributions.postsByStatus} />
+            <DistributionCard title="Contas por status" items={data.distributions.accountsByStatus} />
+            <DistributionCard title="Planos" items={data.distributions.plans} />
+            <DistributionCard title="Tipos de conteudo" items={data.distributions.postsByType} />
+          </div>
+        </div>
+      )}
+
+      {tab === "customers" && (
+        <div className="grid gap-4 xl:grid-cols-2">
+          <AdminTable title="Usuarios" columns={["Nome", "Email", "Empresas", "Posts", "Conversas"]}>
+            {data.users.map((user) => (
+              <tr key={user.id} className="border-t border-white/[0.06]">
+                <td className="px-3 py-3 text-white">{user.name}</td>
+                <td className="px-3 py-3 text-zinc-400">{user.email}</td>
+                <td className="px-3 py-3 text-zinc-400">{user.memberships?.map((item: any) => item.organization?.name).join(", ") || "-"}</td>
+                <td className="px-3 py-3 text-zinc-400">{user._count?.createdPosts ?? 0}</td>
+                <td className="px-3 py-3 text-zinc-400">{user._count?.conversations ?? 0}</td>
+              </tr>
+            ))}
+          </AdminTable>
+          <AdminTable title="Workspaces" columns={["Workspace", "Empresa", "Dono", "Plano", "Limites"]}>
+            {data.workspaces.map((workspace) => (
+              <tr key={workspace.id} className="border-t border-white/[0.06]">
+                <td className="px-3 py-3 text-white">{workspace.name}</td>
+                <td className="px-3 py-3 text-zinc-400">{workspace.organization?.name}</td>
+                <td className="px-3 py-3 text-zinc-400">{workspace.organization?.owner?.email}</td>
+                <td className="px-3 py-3">
+                  <select value={workspace.organization?.plan} onChange={(event) => void updatePlan(workspace.organizationId, event.target.value)} className="rounded-full bg-white/[0.06] px-2 py-1 text-xs text-white">
+                    <option value="STARTER">STARTER</option>
+                    <option value="PRO">PRO</option>
+                    <option value="AGENCY">AGENCY</option>
+                  </select>
+                </td>
+                <td className="px-3 py-3 text-zinc-400">{workspace.organization?.members?.length ?? 0} membros</td>
+              </tr>
+            ))}
+          </AdminTable>
+        </div>
+      )}
+
+      {tab === "instagram" && (
+        <AdminTable title="Contas Instagram" columns={["Conta", "Workspace", "Meta ID", "Status", "Token", "Falhas"]}>
+          {data.instagramAccounts.map((account) => (
+            <tr key={account.id} className="border-t border-white/[0.06]">
+              <td className="px-3 py-3 text-white">@{account.username}</td>
+              <td className="px-3 py-3 text-zinc-400">{account.workspace?.name}</td>
+              <td className="px-3 py-3 text-zinc-500">{account.externalAccountId}</td>
+              <td className="px-3 py-3">
+                <select value={account.status} onChange={(event) => void updateAccountStatus(account.id, event.target.value)} className="rounded-full bg-white/[0.06] px-2 py-1 text-xs text-white">
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="TOKEN_EXPIRING_SOON">TOKEN_EXPIRING_SOON</option>
+                  <option value="TOKEN_EXPIRED">TOKEN_EXPIRED</option>
+                  <option value="DISCONNECTED">DISCONNECTED</option>
+                </select>
+              </td>
+              <td className="px-3 py-3 text-zinc-400">{account.tokenExpiresAt ? new Date(account.tokenExpiresAt).toLocaleDateString("pt-BR") : "-"}</td>
+              <td className="px-3 py-3 text-zinc-400">{account.publishLogs?.filter((log: any) => log.status === "FAILED").length ?? 0}</td>
+            </tr>
+          ))}
+        </AdminTable>
+      )}
+
+      {tab === "content" && (
+        <div className="grid gap-4">
+          <AdminTable title="Posts" columns={["Post", "Empresa", "Conta", "Tipo", "Status", "Agendamento", "Acoes"]}>
+            {data.posts.map((post) => (
+              <tr key={post.id} className="border-t border-white/[0.06]">
+                <td className="max-w-[260px] px-3 py-3 text-white"><span className="line-clamp-2">{post.title || post.caption || post.id}</span></td>
+                <td className="px-3 py-3 text-zinc-400">{post.organization?.name}</td>
+                <td className="px-3 py-3 text-zinc-400">@{post.instagramAccount?.username}</td>
+                <td className="px-3 py-3 text-zinc-400">{post.contentType}</td>
+                <td className="px-3 py-3 text-zinc-400">{post.status}</td>
+                <td className="px-3 py-3 text-zinc-400">{post.scheduledAt ? new Date(post.scheduledAt).toLocaleString("pt-BR") : "-"}</td>
+                <td className="px-3 py-3">
+                  <div className="flex gap-2">
+                    <button type="button" onClick={() => void updatePostStatus(post.id, "CANCELLED")} className="rounded-full bg-white/[0.06] px-2 py-1 text-xs text-zinc-300 hover:text-white">Cancelar</button>
+                    <button type="button" onClick={() => void updatePostStatus(post.id, "SCHEDULED")} className="rounded-full bg-[#8A5FD0]/20 px-2 py-1 text-xs text-[#c9b6ff]">Retry</button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </AdminTable>
+          <AdminTable title="Mídias e storage" columns={["Arquivo", "Workspace", "Tipo", "Tamanho", "Status"]}>
+            {data.media.map((media) => (
+              <tr key={media.id} className="border-t border-white/[0.06]">
+                <td className="px-3 py-3 text-white">{media.fileName ?? media.key}</td>
+                <td className="px-3 py-3 text-zinc-400">{media.workspace?.name ?? "-"}</td>
+                <td className="px-3 py-3 text-zinc-400">{media.mimeType}</td>
+                <td className="px-3 py-3 text-zinc-400">{formatBytes(media.size)}</td>
+                <td className="px-3 py-3 text-zinc-400">{media.status}</td>
+              </tr>
+            ))}
+          </AdminTable>
+        </div>
+      )}
+
+      {tab === "agent" && (
+        <AdminTable title="Conversas do agente" columns={["Titulo", "Usuario", "Workspace", "Mensagens recentes", "Atualizado"]}>
+          {data.conversations.map((conversation) => (
+            <tr key={conversation.id} className="border-t border-white/[0.06]">
+              <td className="px-3 py-3 text-white">{conversation.title ?? conversation.id}</td>
+              <td className="px-3 py-3 text-zinc-400">{conversation.user?.email}</td>
+              <td className="px-3 py-3 text-zinc-400">{conversation.workspace?.name}</td>
+              <td className="max-w-[360px] px-3 py-3 text-zinc-500">{conversation.messages?.map((msg: any) => (typeof msg.content === "string" ? msg.content : msg.content?.text)).filter(Boolean).join(" / ")}</td>
+              <td className="px-3 py-3 text-zinc-400">{new Date(conversation.updatedAt).toLocaleString("pt-BR")}</td>
+            </tr>
+          ))}
+        </AdminTable>
+      )}
+
+      {tab === "system" && (
+        <div className="grid gap-4 xl:grid-cols-2">
+          <DistributionCard title="Health técnico" items={Object.entries(data.health).map(([key, value]) => ({ key, value: String(value) }))} />
+          <AdminTable title="Logs de publicação" columns={["Post", "Conta", "Status", "Erro", "Tentativa"]}>
+            {data.publishLogs.map((log) => (
+              <tr key={log.id} className="border-t border-white/[0.06]">
+                <td className="px-3 py-3 text-white">{log.post?.title ?? log.postId}</td>
+                <td className="px-3 py-3 text-zinc-400">@{log.instagramAccount?.username}</td>
+                <td className="px-3 py-3 text-zinc-400">{log.status}</td>
+                <td className="max-w-[360px] px-3 py-3 text-zinc-500">{log.errorMessage ?? "-"}</td>
+                <td className="px-3 py-3 text-zinc-400">{log.attemptNumber}</td>
+              </tr>
+            ))}
+          </AdminTable>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function DistributionCard({ title, items }: { title: string; items: Array<{ key: string; value: number | string; limits?: Record<string, number | null> }> }) {
+  return (
+    <div className="surface-card p-5">
+      <h3 className="text-sm font-semibold text-white">{title}</h3>
+      <div className="mt-4 space-y-3">
+        {items.length === 0 && <p className="text-sm text-zinc-500">Sem dados.</p>}
+        {items.map((item) => (
+          <div key={item.key} className="flex items-center justify-between gap-3 rounded-[12px] bg-white/[0.035] px-3 py-2">
+            <span className="text-sm text-zinc-300">{item.key}</span>
+            <span className="text-sm font-semibold text-white">{typeof item.value === "number" ? formatMetric(item.value) : item.value}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function AdminTable({ title, columns, children }: { title: string; columns: string[]; children: any }) {
+  return (
+    <div className="surface-card overflow-hidden">
+      <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
+        <h3 className="text-sm font-semibold text-white">{title}</h3>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[760px] text-left text-sm">
+          <thead className="text-[11px] uppercase tracking-[0.08em] text-zinc-500">
+            <tr>{columns.map((column) => <th key={column} className="px-3 py-3 font-medium">{column}</th>)}</tr>
+          </thead>
+          <tbody>{children}</tbody>
+        </table>
+      </div>
+    </div>
   )
 }
 
@@ -1767,6 +2626,39 @@ function PostsWorkspace({
               <p className="mb-2 text-[11px] uppercase tracking-[0.08em] text-zinc-500">Status</p>
               {selectedPost ? <StatusPill status={selectedPost.status} /> : <StatusPill status="DRAFT" />}
             </div>
+            <div className="rounded-[16px] bg-black/15 p-3 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <p className="text-[11px] uppercase tracking-[0.08em] text-zinc-500">Preview</p>
+                <span className="truncate text-xs text-zinc-500">
+                  {selectedPost?.instagramAccount?.username ? `@${selectedPost.instagramAccount.username}` : "Conta nao selecionada"}
+                </span>
+              </div>
+              {postMediaUrls(selectedPost, postForm.mediaUrls).length > 0 ? (
+                <div className="space-y-2">
+                  {postMediaUrls(selectedPost, postForm.mediaUrls).slice(0, 2).map((url) => {
+                    const videoLike = selectedPost?.contentType === "REELS" || selectedPost?.contentType === "STORY" || /\.(mp4|mov|webm)(\?|$)/i.test(url)
+                    return videoLike ? (
+                      <video key={url} src={url} controls className="aspect-video w-full rounded-[12px] bg-black object-cover" />
+                    ) : (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img key={url} src={url} alt="Preview do post" className="aspect-square w-full rounded-[12px] bg-black object-cover" />
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="flex min-h-[120px] items-center justify-center rounded-[12px] bg-white/[0.035] px-4 text-center text-xs text-zinc-500">
+                  {selectedPost?.imagePrompt || selectedPost?.videoPrompt ? "Midia ainda nao gerada; prompt salvo no post." : "Sem midia anexada."}
+                </div>
+              )}
+              <p className="mt-3 line-clamp-5 text-sm leading-6 text-zinc-300">{postForm.caption || selectedPost?.caption || "Sem legenda."}</p>
+              {selectedPost?.hashtags && selectedPost.hashtags.length > 0 && (
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  {selectedPost.hashtags.slice(0, 10).map((tag) => (
+                    <span key={tag} className="rounded-full bg-white/[0.06] px-2 py-1 text-[11px] text-zinc-400">{tag.startsWith("#") ? tag : `#${tag}`}</span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -1785,7 +2677,7 @@ function Approvals({
   onApprove: () => void
   loading: boolean
 }) {
-  const pending = posts.filter((post) => post.status === "PENDING_REVIEW" || post.status === "DRAFT")
+  const pending = posts.filter((post) => post.status === "PENDING_REVIEW")
 
   return (
     <section className="h-full overflow-y-auto px-4 py-6 md:px-7">
@@ -1865,24 +2757,57 @@ const integrationConnectors = [
   },
 ]
 
-type LlmProvider = "claude" | "openai" | "custom"
+type LlmProvider = "claude" | "anthropic" | "openai" | "openai_compatible" | "groq" | "custom"
+type LlmApiFormat = "OPENAI_CHAT_COMPLETIONS" | "OPENAI_RESPONSES" | "OPENAI_IMAGES" | "OPENAI_VIDEOS" | "ANTHROPIC_MESSAGES" | "CUSTOM"
+
+type LlmCapabilities = {
+  supportsChat: boolean
+  supportsToolCalling: boolean
+  supportsStructuredOutput: boolean
+  supportsVisionInput: boolean
+  supportsImageGeneration: boolean
+  supportsImageEditing: boolean
+  supportsVideoGeneration: boolean
+  supportsAudioTranscription: boolean
+  supportsEmbeddings: boolean
+}
+
+type AiModelSettings = {
+  conversationModelIntegrationId?: string | null
+  referenceAnalysisModelIntegrationId?: string | null
+  imageGenerationModelIntegrationId?: string | null
+  videoGenerationModelIntegrationId?: string | null
+  visionAnalysisModelIntegrationId?: string | null
+  embeddingModelIntegrationId?: string | null
+}
 
 type LlmFormState = {
   provider: LlmProvider
+  apiFormat: LlmApiFormat
   name: string
   apiKey: string
   model: string
   baseUrl: string
+  chatEndpoint: string
+  imageEndpoint: string
+  videoEndpoint: string
+  capabilities: LlmCapabilities
 }
 
 type SavedLlmIntegration = {
   id: string
   provider: LlmProvider
+  apiFormat?: LlmApiFormat
   name: string
   model: string
   baseUrl?: string
+  chatEndpoint?: string
+  imageEndpoint?: string
+  videoEndpoint?: string
   apiKeyMasked?: string
-}
+  lastTestStatus?: string | null
+  lastTestError?: string | null
+} & LlmCapabilities
 
 const MAX_LLM_INTEGRATIONS = 5
 
@@ -1901,6 +2826,13 @@ const llmProviders: Array<{
     models: ["claude-sonnet-4.5", "claude-3.5-sonnet-latest", "claude-3.5-haiku-latest", "claude-opus-4.5"],
   },
   {
+    id: "groq",
+    label: "Groq",
+    description: "OpenAI-compatible para conversa rapida e tool calling quando suportado.",
+    color: "#F97316",
+    models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-120b"],
+  },
+  {
     id: "openai",
     label: "OpenAI",
     description: "Modelos OpenAI para conteudo, agentes e automacoes.",
@@ -1915,42 +2847,85 @@ const llmProviders: Array<{
   },
 ]
 
+const capabilityOptions: Array<{ key: keyof LlmCapabilities; label: string }> = [
+  { key: "supportsChat", label: "Conversacao" },
+  { key: "supportsToolCalling", label: "Tool calling" },
+  { key: "supportsStructuredOutput", label: "JSON estruturado" },
+  { key: "supportsVisionInput", label: "Entrada de imagem/visao" },
+  { key: "supportsImageGeneration", label: "Geracao de imagem" },
+  { key: "supportsImageEditing", label: "Edicao de imagem" },
+  { key: "supportsVideoGeneration", label: "Geracao de video" },
+  { key: "supportsAudioTranscription", label: "Transcricao de audio" },
+  { key: "supportsEmbeddings", label: "Embeddings" },
+]
+
+const defaultCapabilities: LlmCapabilities = {
+  supportsChat: true,
+  supportsToolCalling: true,
+  supportsStructuredOutput: false,
+  supportsVisionInput: false,
+  supportsImageGeneration: false,
+  supportsImageEditing: false,
+  supportsVideoGeneration: false,
+  supportsAudioTranscription: false,
+  supportsEmbeddings: false,
+}
+
 const initialLlmForm: LlmFormState = {
   provider: "claude",
+  apiFormat: "ANTHROPIC_MESSAGES",
   name: "",
   apiKey: "",
   model: "claude-sonnet-4.5",
   baseUrl: "",
+  chatEndpoint: "",
+  imageEndpoint: "",
+  videoEndpoint: "",
+  capabilities: defaultCapabilities,
 }
 
 function Integrations({
   llmIntegrations,
+  aiModelSettings,
   selectedLlmIntegrationId,
   setSelectedLlmIntegrationId,
   workspaceId,
   onCreateLlmIntegration,
   onUpdateLlmIntegration,
   onDeleteLlmIntegration,
+  onTestLlmIntegration,
+  onUpdateAiModelSettings,
 }: {
   llmIntegrations: SavedLlmIntegration[]
+  aiModelSettings: AiModelSettings
   selectedLlmIntegrationId: string | null
   setSelectedLlmIntegrationId: (id: string | null) => void
   workspaceId: string | null
   onCreateLlmIntegration: (payload: {
-    provider: "CLAUDE" | "OPENAI" | "CUSTOM"
+    provider: "CLAUDE" | "ANTHROPIC" | "OPENAI" | "OPENAI_COMPATIBLE" | "GROQ" | "CUSTOM"
+    apiFormat?: LlmApiFormat
     name: string
     apiKey: string
     baseUrl?: string
     model: string
-  }) => Promise<any | null>
+    chatEndpoint?: string
+    imageEndpoint?: string
+    videoEndpoint?: string
+  } & Partial<LlmCapabilities>) => Promise<any | null>
   onUpdateLlmIntegration: (id: string, payload: {
-    provider?: "CLAUDE" | "OPENAI" | "CUSTOM"
+    provider?: "CLAUDE" | "ANTHROPIC" | "OPENAI" | "OPENAI_COMPATIBLE" | "GROQ" | "CUSTOM"
+    apiFormat?: LlmApiFormat
     name?: string
     apiKey?: string
     baseUrl?: string
     model?: string
-  }) => Promise<any | null>
+    chatEndpoint?: string
+    imageEndpoint?: string
+    videoEndpoint?: string
+  } & Partial<LlmCapabilities>) => Promise<any | null>
   onDeleteLlmIntegration: (id: string) => Promise<void>
+  onTestLlmIntegration: (id: string) => Promise<void>
+  onUpdateAiModelSettings: (payload: AiModelSettings) => Promise<void>
 }) {
   const [activeTab, setActiveTab] = useState<IntegrationTab>("llms")
   const [showLlmForm, setShowLlmForm] = useState(false)
@@ -1972,21 +2947,42 @@ function Integrations({
 
   function selectLlmProvider(provider: LlmProvider) {
     const providerConfig = llmProviders.find((item) => item.id === provider)
+    const isAnthropic = provider === "claude" || provider === "anthropic"
+    const isGroq = provider === "groq"
     setLlmForm((current) => ({
       ...current,
       provider,
+      apiFormat: isAnthropic ? "ANTHROPIC_MESSAGES" : "OPENAI_CHAT_COMPLETIONS",
       model: providerConfig?.models?.[0] ?? "",
-      baseUrl: provider === "custom" ? current.baseUrl : "",
+      baseUrl: provider === "custom" ? current.baseUrl : provider === "groq" ? "https://api.groq.com/openai/v1" : "",
+      capabilities: {
+        ...current.capabilities,
+        supportsChat: true,
+        supportsToolCalling: !isGroq,
+        supportsStructuredOutput: !isAnthropic,
+        supportsImageGeneration: false,
+        supportsVideoGeneration: false,
+      },
     }))
+  }
+
+  function providerForApi(provider: LlmProvider) {
+    if (provider === "claude") return "CLAUDE"
+    return provider.toUpperCase() as "CLAUDE" | "ANTHROPIC" | "OPENAI" | "OPENAI_COMPATIBLE" | "GROQ" | "CUSTOM"
   }
 
   async function saveLlmIntegration() {
     if (!canSaveLlm) return
     const payload = {
-      provider: llmForm.provider.toUpperCase() as "CLAUDE" | "OPENAI" | "CUSTOM",
+      provider: providerForApi(llmForm.provider),
+      apiFormat: llmForm.apiFormat,
       name: llmForm.name.trim(),
       model: llmForm.model.trim(),
-      baseUrl: isCustomProvider ? llmForm.baseUrl.trim() : undefined,
+      baseUrl: llmForm.baseUrl.trim() || undefined,
+      chatEndpoint: llmForm.chatEndpoint.trim() || undefined,
+      imageEndpoint: llmForm.imageEndpoint.trim() || undefined,
+      videoEndpoint: llmForm.videoEndpoint.trim() || undefined,
+      ...llmForm.capabilities,
       ...(llmForm.apiKey.trim() ? { apiKey: llmForm.apiKey.trim() } : {}),
     }
     const saved = editingLlmId
@@ -2003,10 +2999,25 @@ function Integrations({
     setEditingLlmId(integration.id)
     setLlmForm({
       provider: integration.provider,
+      apiFormat: integration.apiFormat ?? "OPENAI_CHAT_COMPLETIONS",
       name: integration.name,
       apiKey: "",
       model: integration.model,
       baseUrl: integration.baseUrl ?? "",
+      chatEndpoint: integration.chatEndpoint ?? "",
+      imageEndpoint: integration.imageEndpoint ?? "",
+      videoEndpoint: integration.videoEndpoint ?? "",
+      capabilities: {
+        supportsChat: integration.supportsChat,
+        supportsToolCalling: integration.supportsToolCalling,
+        supportsStructuredOutput: integration.supportsStructuredOutput,
+        supportsVisionInput: integration.supportsVisionInput,
+        supportsImageGeneration: integration.supportsImageGeneration,
+        supportsImageEditing: integration.supportsImageEditing,
+        supportsVideoGeneration: integration.supportsVideoGeneration,
+        supportsAudioTranscription: integration.supportsAudioTranscription,
+        supportsEmbeddings: integration.supportsEmbeddings,
+      },
     })
     setShowLlmForm(true)
   }
@@ -2015,6 +3026,15 @@ function Integrations({
     setShowLlmForm(false)
     setEditingLlmId(null)
     setLlmForm(initialLlmForm)
+  }
+
+  function modelsForCapability(capability: keyof LlmCapabilities) {
+    return llmIntegrations.filter((integration) => integration[capability])
+  }
+
+  async function updateWorkspaceModelSetting(key: keyof AiModelSettings, value: string | null) {
+    const nextSettings = { ...aiModelSettings, [key]: value || null }
+    await onUpdateAiModelSettings(nextSettings)
   }
 
   return (
@@ -2125,6 +3145,39 @@ function Integrations({
                 )}
               </div>
 
+              <IntegrationPanel className="space-y-4">
+                <div>
+                  <h3 className="text-[15px] font-semibold text-white">Configuracao de modelos do workspace</h3>
+                  <p className="mt-1 text-[13px] text-zinc-500">Defina qual integracao sera usada em cada papel operacional do agente.</p>
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <Field label="Modelo principal do agente">
+                    <select className="field-input" value={aiModelSettings.conversationModelIntegrationId ?? ""} onChange={(event) => void updateWorkspaceModelSetting("conversationModelIntegrationId", event.target.value || null)}>
+                      <option value="">Nao configurado</option>
+                      {modelsForCapability("supportsChat").map((integration) => <option key={integration.id} value={integration.id}>{integration.name} · {integration.model}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Analise de referencias">
+                    <select className="field-input" value={aiModelSettings.referenceAnalysisModelIntegrationId ?? ""} onChange={(event) => void updateWorkspaceModelSetting("referenceAnalysisModelIntegrationId", event.target.value || null)}>
+                      <option value="">Usar modelo principal</option>
+                      {modelsForCapability("supportsChat").map((integration) => <option key={integration.id} value={integration.id}>{integration.name} · {integration.model}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Geracao de imagem">
+                    <select className="field-input" value={aiModelSettings.imageGenerationModelIntegrationId ?? ""} onChange={(event) => void updateWorkspaceModelSetting("imageGenerationModelIntegrationId", event.target.value || null)}>
+                      <option value="">Sem geracao de imagem</option>
+                      {modelsForCapability("supportsImageGeneration").map((integration) => <option key={integration.id} value={integration.id}>{integration.name} · {integration.model}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Geracao de video">
+                    <select className="field-input" value={aiModelSettings.videoGenerationModelIntegrationId ?? ""} onChange={(event) => void updateWorkspaceModelSetting("videoGenerationModelIntegrationId", event.target.value || null)}>
+                      <option value="">Sem geracao de video</option>
+                      {modelsForCapability("supportsVideoGeneration").map((integration) => <option key={integration.id} value={integration.id}>{integration.name} · {integration.model}</option>)}
+                    </select>
+                  </Field>
+                </div>
+              </IntegrationPanel>
+
               {showLlmForm && (
                 <IntegrationPanel className="space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2219,6 +3272,51 @@ function Integrations({
                     </Field>
                   </div>
 
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <Field label="Formato da API">
+                      <select
+                        value={llmForm.apiFormat}
+                        onChange={(event) => setLlmForm((current) => ({ ...current, apiFormat: event.target.value as LlmApiFormat }))}
+                        className="field-input"
+                      >
+                        <option value="OPENAI_CHAT_COMPLETIONS">OpenAI chat/completions</option>
+                        <option value="OPENAI_RESPONSES">OpenAI responses</option>
+                        <option value="OPENAI_IMAGES">OpenAI images</option>
+                        <option value="OPENAI_VIDEOS">OpenAI videos</option>
+                        <option value="ANTHROPIC_MESSAGES">Anthropic messages</option>
+                        <option value="CUSTOM">Custom</option>
+                      </select>
+                    </Field>
+                    <Field label="Endpoint chat">
+                      <input value={llmForm.chatEndpoint} onChange={(event) => setLlmForm((current) => ({ ...current, chatEndpoint: event.target.value }))} className="field-input" placeholder="Opcional" />
+                    </Field>
+                    <Field label="Endpoint imagem">
+                      <input value={llmForm.imageEndpoint} onChange={(event) => setLlmForm((current) => ({ ...current, imageEndpoint: event.target.value }))} className="field-input" placeholder="Opcional" />
+                    </Field>
+                    <Field label="Endpoint video">
+                      <input value={llmForm.videoEndpoint} onChange={(event) => setLlmForm((current) => ({ ...current, videoEndpoint: event.target.value }))} className="field-input" placeholder="Opcional" />
+                    </Field>
+                  </div>
+
+                  <div className="rounded-[14px] border border-white/[0.06] bg-white/[0.025] p-4">
+                    <p className="mb-3 text-[11px] font-semibold uppercase tracking-[0.08em] text-zinc-600">Capacidades</p>
+                    <div className="grid gap-2 md:grid-cols-3">
+                      {capabilityOptions.map((capability) => (
+                        <label key={capability.key} className="flex items-center gap-2 rounded-[10px] border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-zinc-300">
+                          <input
+                            type="checkbox"
+                            checked={llmForm.capabilities[capability.key]}
+                            onChange={(event) => setLlmForm((current) => ({
+                              ...current,
+                              capabilities: { ...current.capabilities, [capability.key]: event.target.checked },
+                            }))}
+                          />
+                          {capability.label}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] pt-4">
                     <p className="max-w-[520px] text-xs leading-5 text-zinc-500">
                       {reachedLlmLimit && !isEditingLlm
@@ -2268,16 +3366,41 @@ function Integrations({
                             <p className="mt-1 truncate text-[13px] text-zinc-500">
                               {provider.label} · {integration.model}
                             </p>
+                            <p className="mt-1 line-clamp-1 text-[11px] text-zinc-600">
+                              {[
+                                integration.supportsChat && "chat",
+                                integration.supportsToolCalling && "tools",
+                                integration.supportsImageGeneration && "imagem",
+                                integration.supportsVideoGeneration && "video",
+                                integration.supportsEmbeddings && "embeddings",
+                              ].filter(Boolean).join(" · ") || "sem capacidades marcadas"}
+                            </p>
+                            {integration.lastTestStatus && (
+                              <p className={`mt-1 text-[11px] ${integration.lastTestStatus === "success" ? "text-emerald-300" : "text-orange-300"}`}>
+                                Teste: {integration.lastTestStatus}{integration.lastTestError ? ` · ${integration.lastTestError.slice(0, 80)}` : ""}
+                              </p>
+                            )}
                             {integration.baseUrl && <p className="mt-0.5 truncate text-xs text-zinc-600">{integration.baseUrl}</p>}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => setSelectedLlmIntegrationId(integration.id)}
-                            className="rounded-[8px] border border-[#8A5FD0]/30 bg-[#8A5FD0]/10 px-3 py-2 text-xs font-medium text-[#8A5FD0] transition hover:bg-[#8A5FD0]/20"
+                            onClick={() => {
+                              setSelectedLlmIntegrationId(integration.id)
+                              if (integration.supportsChat) void updateWorkspaceModelSetting("conversationModelIntegrationId", integration.id)
+                            }}
+                            disabled={!integration.supportsChat}
+                            className="rounded-[8px] border border-[#8A5FD0]/30 bg-[#8A5FD0]/10 px-3 py-2 text-xs font-medium text-[#8A5FD0] transition hover:bg-[#8A5FD0]/20 disabled:opacity-40"
                           >
                             Usar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onTestLlmIntegration(integration.id)}
+                            className="rounded-[8px] border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-300 transition hover:text-white"
+                          >
+                            Testar
                           </button>
                           <button
                             type="button"
@@ -2392,7 +3515,7 @@ function Settings({
   onCreateWorkspace: (name: string) => void
   onUpdateWorkspace: (name: string) => void
   onDeleteWorkspace: () => void
-  onCreateAccount: (payload?: { username?: string; displayName?: string; externalAccountId?: string; accessTokenEncrypted?: string }) => void
+  onCreateAccount: (payload: { username: string; displayName: string; externalAccountId: string; accessTokenEncrypted: string }) => void
   onUpdateAccount: (id: string, payload: { username?: string; displayName?: string }) => void
   onDeleteAccount: (id: string) => void
   onSaveBrand: () => void
@@ -2407,10 +3530,10 @@ function Settings({
   const [settingsTab, setSettingsTab] = useState<"account" | "organization" | "workspace" | "instagram">("account")
   const [showGuidelines, setShowGuidelines] = useState(false)
   const [accountForm, setAccountForm] = useState({
-    username: "viralyzer.demo",
-    displayName: "Viralyzer Demo",
+    username: "",
+    displayName: "",
     externalAccountId: "",
-    accessTokenEncrypted: "dev:token:placeholder",
+    accessTokenEncrypted: "",
   })
 
   useEffect(() => {
@@ -2428,10 +3551,10 @@ function Settings({
   function resetAccountForm() {
     setEditingAccountId(null)
     setAccountForm({
-      username: "viralyzer.demo",
-      displayName: "Viralyzer Demo",
+      username: "",
+      displayName: "",
       externalAccountId: "",
-      accessTokenEncrypted: "dev:token:placeholder",
+      accessTokenEncrypted: "",
     })
   }
 
@@ -2446,6 +3569,7 @@ function Settings({
     if (editingAccountId) {
       onUpdateAccount(editingAccountId, { username: payload.username, displayName: payload.displayName })
     } else {
+      if (!payload.externalAccountId || !payload.accessTokenEncrypted) return
       onCreateAccount(payload)
     }
     resetAccountForm()
@@ -2592,17 +3716,17 @@ function Settings({
                 </button>
               </div>
               <Field label="Usuario">
-                <input value={accountForm.username} onChange={(event) => setAccountForm((current) => ({ ...current, username: event.target.value }))} className="field-input" placeholder="viralyzer.demo" />
+                <input value={accountForm.username} onChange={(event) => setAccountForm((current) => ({ ...current, username: event.target.value }))} className="field-input" placeholder="usuario_da_conta" />
               </Field>
               <Field label="Nome de exibicao">
-                <input value={accountForm.displayName} onChange={(event) => setAccountForm((current) => ({ ...current, displayName: event.target.value }))} className="field-input" placeholder="Viralyzer Demo" />
+                <input value={accountForm.displayName} onChange={(event) => setAccountForm((current) => ({ ...current, displayName: event.target.value }))} className="field-input" placeholder="Nome exibido no Instagram" />
               </Field>
               {!editingAccountId && (
                 <div className="grid gap-3">
                   <Field label="External account ID">
-                    <input value={accountForm.externalAccountId} onChange={(event) => setAccountForm((current) => ({ ...current, externalAccountId: event.target.value }))} className="field-input" placeholder="Opcional em dev" />
+                    <input value={accountForm.externalAccountId} onChange={(event) => setAccountForm((current) => ({ ...current, externalAccountId: event.target.value }))} className="field-input" placeholder="ID retornado pela Meta" />
                   </Field>
-                  <Field label="Access token dev">
+                  <Field label="Access token">
                     <input value={accountForm.accessTokenEncrypted} onChange={(event) => setAccountForm((current) => ({ ...current, accessTokenEncrypted: event.target.value }))} className="field-input" />
                   </Field>
                 </div>
@@ -2632,7 +3756,7 @@ function Settings({
                             username: account.username,
                             displayName: account.displayName ?? account.username,
                             externalAccountId: account.externalAccountId ?? "",
-                            accessTokenEncrypted: "dev:token:placeholder",
+                            accessTokenEncrypted: "",
                           })
                         }}
                         className="grid size-7 place-items-center rounded-full border border-white/10 text-zinc-300 hover:bg-white/[0.06] hover:text-white"

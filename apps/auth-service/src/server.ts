@@ -38,6 +38,7 @@ fastify.get("/metrics", async () => ({ data: metrics }))
 
 const REFRESH_TTL_SECONDS = 60 * 60 * 24 * 7
 const rolePermissions: Record<string, number> = {
+  SUPER_ADMIN: 0xffff,
   OWNER: 0xffff,
   ADMIN: 0xffff,
   EDITOR: 0x0fff,
@@ -58,7 +59,25 @@ async function comparePassword(pw: string, hash: string): Promise<boolean> {
   return bcrypt.compare(pw, hash)
 }
 
-async function signAccessToken(userId: string, organizationId: string): Promise<string> {
+function superAdminEmails() {
+  return env.SUPER_ADMIN_EMAILS.split(",").map((email) => email.trim().toLowerCase()).filter(Boolean)
+}
+
+function isSuperAdminEmail(email: string) {
+  return superAdminEmails().includes(email.toLowerCase())
+}
+
+async function signAccessToken(userId: string, organizationId?: string | null): Promise<string> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } })
+  if (user?.email && isSuperAdminEmail(user.email)) {
+    return fastify.jwt.sign(
+      { sub: userId, organizationId: null, role: "SUPER_ADMIN", permissions: rolePermissions.SUPER_ADMIN, type: "access", scope: "platform" },
+      { expiresIn: env.JWT_ACCESS_EXPIRES_IN },
+    )
+  }
+
+  if (!organizationId) throw new AppError(401, "NO_ORG", "Usuario nao pertence a nenhuma organizacao")
+
   const role = await prisma.organizationMember.findFirst({
     where: { userId, organizationId },
     select: { role: true },
@@ -198,16 +217,17 @@ fastify.post<{
     where: { userId: user.id },
     select: { organizationId: true, role: true },
   })
-  if (!membership) return Errors.Unauthorized("NO_ORG", "Usuário não pertence a nenhuma organização")
+  if (!membership && !isSuperAdminEmail(user.email)) return Errors.Unauthorized("NO_ORG", "Usuário não pertence a nenhuma organização")
 
-  const accessToken = await signAccessToken(user.id, membership.organizationId)
+  const accessToken = await signAccessToken(user.id, membership?.organizationId)
   const refreshToken = await signRefreshToken(user.id)
   setRefreshCookie(reply, refreshToken)
   return {
     data: {
       user: { id: user.id, name: user.name, email: user.email },
-      organizationId: membership.organizationId,
-      role: membership.role,
+      organizationId: membership?.organizationId ?? null,
+      role: isSuperAdminEmail(user.email) ? "SUPER_ADMIN" : membership?.role,
+      isSuperAdmin: isSuperAdminEmail(user.email),
       accessToken,
     },
   }
@@ -237,8 +257,11 @@ fastify.post("/auth/refresh", async (request, reply) => {
       where: { userId: payload.sub },
       select: { organizationId: true },
     })
-    if (!membership) return Errors.Unauthorized("NO_ORG", "Usuário não pertence a nenhuma organização")
-    const accessToken = await signAccessToken(payload.sub, membership.organizationId)
+    const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { email: true } })
+    if (!membership && (!user?.email || !isSuperAdminEmail(user.email))) {
+      return Errors.Unauthorized("NO_ORG", "Usuário não pertence a nenhuma organização")
+    }
+    const accessToken = await signAccessToken(payload.sub, membership?.organizationId)
     return { data: { accessToken } }
   } catch {
     return Errors.Unauthorized("INVALID_REFRESH_TOKEN", "Refresh token inválido")
@@ -302,6 +325,7 @@ fastify.get("/auth/me", async (request, reply) => {
         email: user.email,
         avatarUrl: user.avatarUrl,
         createdAt: user.createdAt,
+        isSuperAdmin: isSuperAdminEmail(user.email),
         organizations: user.memberships.map((membership) => ({
           id: membership.organization.id,
           name: membership.organization.name,

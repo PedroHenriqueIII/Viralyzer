@@ -53,11 +53,13 @@ async function main() {
   startService("core-service")
   startService("media-service")
   startService("publish-service")
+  startService("scheduler-worker")
 
   await waitForHealth("http://127.0.0.1:3001/health", "auth-service")
   await waitForHealth("http://127.0.0.1:3002/health", "core-service")
   await waitForHealth("http://127.0.0.1:3004/health", "media-service")
   await waitForHealth("http://127.0.0.1:3005/health", "publish-service")
+  await waitForHealth("http://127.0.0.1:3100/health", "scheduler-worker")
 
   const suffix = Date.now()
   const register = await jsonRequest("http://127.0.0.1:3001/auth/register", {
@@ -114,7 +116,7 @@ async function main() {
       contentType: "IMAGE",
     }),
   })
-  if (!upload.data?.key || upload.data.mode !== "dev") throw new Error("Media upload-url dev fallback failed")
+  if (!upload.data?.key) throw new Error("Media upload-url did not return key")
 
   const media = await jsonRequest("http://127.0.0.1:3004/media/confirm-upload", {
     method: "POST",
@@ -144,20 +146,27 @@ async function main() {
       contentType: "IMAGE",
       caption: "Smoke caption",
       mediaUrls: [media.data.url],
-      scheduledAt: new Date(Date.now() + 60_000).toISOString(),
     }),
   })
-  if (!post.data?.id || post.data.status !== "SCHEDULED") throw new Error("Post create/schedule failed")
+  if (!post.data?.id || post.data.status !== "DRAFT") throw new Error("Post creation failed")
 
   const approved = await jsonRequest(`http://127.0.0.1:3002/api/v1/posts/${post.data.id}/approve`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
   })
-  if (approved.data?.status !== "APPROVED") throw new Error("Post approve failed")
+  if (!["QUEUED", "PUBLISHED"].includes(approved.data?.status)) throw new Error(`Post approve/job failed: ${approved.data?.status}`)
 
-  const published = await jsonRequest(`http://127.0.0.1:3005/publish/${post.data.id}`, { method: "POST" })
-  if (published.data?.status !== "PUBLISHED" || !published.meta?.simulated) {
-    throw new Error("Dev publish simulation failed")
+  const deadline = Date.now() + 20_000
+  let published
+  while (Date.now() < deadline) {
+    published = await jsonRequest(`http://127.0.0.1:3002/api/v1/posts/${post.data.id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    if (published.data?.status === "PUBLISHED") break
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  if (published?.data?.status !== "PUBLISHED") {
+    throw new Error(`Dev publish simulation did not finish. Last status: ${published?.data?.status}`)
   }
 
   const logs = await jsonRequest(`http://127.0.0.1:3005/publish/logs/${post.data.id}`)

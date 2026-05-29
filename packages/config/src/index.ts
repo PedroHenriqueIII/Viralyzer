@@ -25,8 +25,12 @@ export const envSchema = z.object({
   ANTHROPIC_API_KEY: z.string().min(1),
   ANTHROPIC_MODEL: z.string().default("claude-sonnet-4-20250514"),
 
-  // Exa API
-  EXA_API_KEY: z.string().min(1),
+  // Exa API (legacy optional)
+  EXA_API_KEY: z.string().optional(),
+
+  // Firecrawl API
+  FIRECRAWL_API_KEY: z.string().optional(),
+  FIRECRAWL_BASE_URL: z.string().url().default("https://api.firecrawl.dev"),
 
   // Meta / Instagram
   META_APP_ID: z.string().min(1),
@@ -63,6 +67,7 @@ export const publicEnvSchema = envSchema.pick({
   PORT: true,
   CORS_ORIGIN: true,
   ANTHROPIC_MODEL: true,
+  FIRECRAWL_BASE_URL: true,
   META_GRAPH_BASE_URL: true,
   R2_PUBLIC_BASE_URL: true,
 })

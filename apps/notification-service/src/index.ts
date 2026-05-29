@@ -3,7 +3,7 @@ import Redis from "ioredis"
 import { Resend } from "resend"
 
 const resend = new Resend(process.env.RESEND_API_KEY || "")
-const connection = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379")
+const connection = new Redis(process.env.REDIS_URL ?? "redis://localhost:16379")
 const workerOptions = { connection, concurrency: 5, skipVersionCheck: true }
 
 type NotificationJob = {

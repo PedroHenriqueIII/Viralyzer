@@ -27,6 +27,8 @@ const envSchema = z.object({
   REDIS_URL: z.string().url(),
   JWT_SECRET: z.string().min(32),
   INTERNAL_SERVICE_TOKEN: z.string().min(32),
+  SCHEDULER_WORKER_URL: z.string().url().default("http://127.0.0.1:3100"),
+  SUPER_ADMIN_EMAILS: z.string().optional().default(""),
 })
 
 export const env = envSchema.parse(process.env)

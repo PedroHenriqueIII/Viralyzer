@@ -14,7 +14,8 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner"
 const fastify = Fastify({ logger: env.NODE_ENV === "development" })
 const connection = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null })
 const queueOptions = { connection, skipVersionCheck: true }
-const bullMqEnabled = await supportsBullMq(connection)
+const redisCompatibility = await checkBullMqCompatibility(connection)
+const bullMqEnabled = redisCompatibility.ok
 const mediaQueue = bullMqEnabled ? new Queue("media-processing", queueOptions as any) : null
 const s3 = createS3Client()
 const metrics = { requests: 0, errors: 0, inlineProcessed: 0, queued: 0, startedAt: new Date().toISOString() }
@@ -38,7 +39,8 @@ const mediaWorker = bullMqEnabled
 
 const ALLOWED_IMAGE = new Set(["image/jpeg", "image/png", "image/webp"])
 const ALLOWED_VIDEO = new Set(["video/mp4", "video/quicktime", "video/mov"])
-const ALLOWED = new Set([...ALLOWED_IMAGE, ...ALLOWED_VIDEO])
+const ALLOWED_AUDIO = new Set(["audio/mpeg", "audio/mp3", "audio/wav", "audio/webm", "audio/ogg", "audio/mp4"])
+const ALLOWED = new Set([...ALLOWED_IMAGE, ...ALLOWED_VIDEO, ...ALLOWED_AUDIO])
 
 const MAX_SIZES: Record<string, number> = {
   "image/jpeg": 8 * 1024 * 1024,
@@ -47,6 +49,12 @@ const MAX_SIZES: Record<string, number> = {
   "video/mp4": 1 * 1024 * 1024 * 1024,
   "video/quicktime": 1 * 1024 * 1024 * 1024,
   "video/mov": 1 * 1024 * 1024 * 1024,
+  "audio/mpeg": 100 * 1024 * 1024,
+  "audio/mp3": 100 * 1024 * 1024,
+  "audio/wav": 100 * 1024 * 1024,
+  "audio/webm": 100 * 1024 * 1024,
+  "audio/ogg": 100 * 1024 * 1024,
+  "audio/mp4": 100 * 1024 * 1024,
 }
 
 const uploadUrlSchema = z.object({
@@ -76,8 +84,12 @@ const updateMediaSchema = z.object({
   status: z.enum(["PENDING", "READY", "PROCESSING", "FAILED"]).optional(),
 })
 
-fastify.get("/health", async () => ({ status: "ok", service: "media-service" }))
-fastify.get("/metrics", async () => ({ data: { ...metrics, bullMqEnabled } }))
+if (!bullMqEnabled) {
+  fastify.log.warn({ err: redisCompatibility.error }, "media queue disabled; falling back to inline processing")
+}
+
+fastify.get("/health", async () => ({ status: "ok", service: "media-service", bullMqEnabled, redisCompatibility }))
+fastify.get("/metrics", async () => ({ data: { ...metrics, bullMqEnabled, redisCompatibility } }))
 
 fastify.post("/media/upload-url", async (request, reply) => {
   const parsed = uploadUrlSchema.safeParse(request.body)
@@ -300,15 +312,17 @@ async function processMedia(mediaId: string) {
   })
 }
 
-async function supportsBullMq(redis: Redis): Promise<boolean> {
+async function checkBullMqCompatibility(redis: Redis): Promise<{ ok: boolean; version?: string; error?: string }> {
   try {
     const info = await redis.info("server")
     const version = /redis_version:(\d+)\.(\d+)\.(\d+)/.exec(info)
-    if (!version) return true
+    if (!version) return { ok: true }
     const major = Number(version[1])
-    return major >= 5
-  } catch {
-    return false
+    const label = `${version[1]}.${version[2]}.${version[3]}`
+    if (major >= 5) return { ok: true, version: label }
+    return { ok: false, version: label, error: `Redis ${label} nao suporta BullMQ. Use o Redis 7 do Docker.` }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Falha ao verificar Redis" }
   }
 }
 
